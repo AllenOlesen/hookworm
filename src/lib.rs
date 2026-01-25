@@ -12,6 +12,15 @@ pub fn add(left: u64, right: u64) -> u64 {
     left + right
 }
 
+pub fn install_hooks() -> i32 {
+    return 0;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn install_hooks_from_c() -> ffi::c_int {
+    return 0;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
