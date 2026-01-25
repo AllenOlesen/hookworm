@@ -1,33 +1,30 @@
 use core::ffi;
 
-#[unsafe(no_mangle)]
-pub extern "C" fn add_rust(left: ffi::c_ulonglong, right: ffi::c_ulonglong) -> ffi::c_ulonglong {
-    println!("In rust with args [{left}] and [{right}]");
-    let sum = add(left, right);
-    println!("In Rust return: [{sum}]");
-    return sum;
-}
+pub fn install_all_hooks() -> i32 {
+    unsafe {
+        let lib = libloading::os::unix::Library::this();
+        let func: libloading::os::unix::Symbol<unsafe extern "C" fn()> =
+            lib.get(b"hook_me\x00").expect("Failed to find symbol");
+        func();
+    }
 
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
-
-pub fn install_hooks() -> i32 {
     return 0;
 }
 
+// Entry point to install the hooks when loaded via dlopen or some other dynamic loader
 #[unsafe(no_mangle)]
 pub extern "C" fn install_hooks_from_c() -> ffi::c_int {
-    return 0;
+    println!("In Rust, installing hooks");
+    return install_all_hooks();
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// #[cfg(test)]
+// mod tests {
+//     use super::*;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+//     #[test]
+//     fn it_works() {
+//         let result = add(2, 2);
+//         assert_eq!(result, 4);
+//     }
+// }
