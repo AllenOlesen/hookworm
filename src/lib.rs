@@ -1,5 +1,7 @@
+use core::ffi;
+
 #[unsafe(no_mangle)]
-pub extern "C" fn add_rust(left: u64, right: u64) -> u64 {
+pub extern "C" fn add_rust(left: ffi::c_ulonglong, right: ffi::c_ulonglong) -> u64 {
     println!("In rust with args [{left}] and [{right}]");
     let sum = add(left, right);
     println!("In Rust return: [{sum}]");
