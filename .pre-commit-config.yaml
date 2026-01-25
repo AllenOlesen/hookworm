@@ -3,3 +3,8 @@ repos:
       rev: v14.0.6
       hooks:
           - id: clang-format
+    - repo: https://github.com/doublify/pre-commit-rust
+      rev: master
+      hooks:
+          - id: fmt
+          - id: cargo-check
