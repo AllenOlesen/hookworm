@@ -1,0 +1,3 @@
+#!/bin/bash
+clang ./test/test_loader.c -lrusthook -L./target/debug
+RUST_BACKTRACE=1 LD_LIBRARY_PATH="./target/debug" ./a.out
