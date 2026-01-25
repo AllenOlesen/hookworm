@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <unistd.h>
 extern uint64_t add_rust(uint64_t, uint64_t);
 extern int install_hooks_from_c();
 
@@ -24,6 +25,7 @@ int main() {
   }
   printf("Found hook_me in C @ %p\n", func);
   install_hooks_from_c();
+
   hook_me();
   return 0;
 }
