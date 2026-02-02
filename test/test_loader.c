@@ -2,11 +2,16 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 extern uint64_t add_rust(uint64_t, uint64_t);
 extern int install_hooks_from_c();
 
 __attribute__((visibility("default"))) void hook_me() {
+  int i = rand();
+  int x = rand();
+  int z = i + x;
+  printf("%d %d %d", i, x, z);
   printf("NOT hooked!\n");
   return;
 }
