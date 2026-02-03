@@ -8,6 +8,9 @@ libloading = "0.8"
 libc = "0.2"
 errno = "0.3"
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+zydis = "4.1.1"
+
 [lib]
 name = "rusthook"
 crate-type = ["cdylib"]
