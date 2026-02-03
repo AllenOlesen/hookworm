@@ -1,3 +1,4 @@
+mod arch;
 use core::ffi::{self};
 use errno::errno;
 use libc::{PROT_EXEC, PROT_READ, PROT_WRITE};
@@ -5,10 +6,6 @@ use std::ptr::{NonNull, copy_nonoverlapping, null};
 //use std::{fs::set_permissions, slice};
 //num::Wrapping
 const PAGE_LEN: usize = 4096;
-const JMP_STUB: [u8; 6] = [
-    0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, // jmp [rip+0]
-         // PTR to function goes here
-];
 
 pub struct InlineHook {
     function_name: String,
@@ -22,7 +19,7 @@ pub struct InlineHook {
 
 impl InlineHook {
     // Find the page boundary because mprotect needs a page aligned address
-    fn install_hook(
+    fn install(
         &mut self,
         install_address: *mut ffi::c_void,
         destination_address: *mut ffi::c_void,
@@ -33,22 +30,7 @@ impl InlineHook {
         // @todo save off and restore perms
         set_permissions(page_boundary, PROT_READ | PROT_EXEC | PROT_WRITE);
         println!("Successfully set permissions to RWX");
-
-        // Generate the trampoline asm with the target address
-        let mut generated_asm = Vec::from(JMP_STUB.clone());
-        println!("Stub: {generated_asm:#X?}");
-        // Write the pointer value itself into the stub
-        generated_asm.extend_from_slice(&(destination_address as usize).to_le_bytes());
-        println!("Stub: {generated_asm:#X?}");
-        let install_address = install_address as *mut u8;
-        println!("About to write to {install_address:?}");
-
-        // Write the stub
-        unsafe {
-            copy_nonoverlapping(generated_asm.as_ptr(), install_address, generated_asm.len());
-            //            core::arch::asm!(".byte 0xcc");
-        }
-
+        arch::install_inline_hook(install_address, destination_address);
         return;
     }
 }
@@ -98,7 +80,7 @@ pub fn install_inline_hook(
     println!("Found {:} @ {func_addr:?}", this_hook.function_name);
 
     // Next, set the permissions as required
-    this_hook.install_hook(func_addr, destination);
+    this_hook.install(func_addr, destination);
     return Err(-1);
 }
 
