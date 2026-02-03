@@ -1,4 +1,3 @@
-//use crate::hook::error::HookError;
 use core::ffi::{self};
 use std::ptr::copy_nonoverlapping;
 const JMP_STUB: [u8; 6] = [
