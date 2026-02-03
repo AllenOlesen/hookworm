@@ -1,15 +1,36 @@
+#include "test_loader.h"
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
-
+#include <stdlib.h>
+#include <unistd.h>
 extern uint64_t add_rust(uint64_t, uint64_t);
+extern int install_hooks_from_c();
+
+__attribute__((visibility("default"))) void hook_me() {
+  int i = rand();
+  int x = rand();
+  int z = i + x;
+  printf("%d %d %d", i, x, z);
+  printf("NOT hooked!\n");
+  return;
+}
 
 int main() {
-  uint64_t left = 123456789;
-  uint64_t right = 21421324;
-  uint64_t sum = 0;
-  printf("In C using [%lu] [%lu]\n", left, right);
-  sum = add_rust(left, right);
-  printf("In C sum [%lu]\n", sum);
+  void *h = dlopen(NULL, RTLD_LAZY | RTLD_LOCAL);
+  if (h == NULL) {
+    printf("failed to dlopen %s\n", dlerror());
+    return -1;
+  }
+
+  void *func = dlsym(h, "hook_me");
+  if (func == NULL) {
+    printf("failed to dlsym %s\n", dlerror());
+    return -1;
+  }
+  printf("Found hook_me in C @ %p\n", func);
+  install_hooks_from_c();
+
+  hook_me();
   return 0;
 }
