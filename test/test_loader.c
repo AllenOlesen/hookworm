@@ -8,9 +8,18 @@ extern uint64_t add_rust(uint64_t, uint64_t);
 extern int install_hooks_from_c();
 
 __attribute__((visibility("default"))) void hook_me() {
+    int a = 4;
+    int b = 2;
+    (void)a;
+    a = b + 66;
+    b = a + b;
+    a = b + a;
+
+
   int i = rand();
   int x = rand();
-  int z = i + x;
+  int z = i + x + a;
+  z = z  + b + z * b;
   printf("%d %d %d", i, x, z);
   printf("NOT hooked!\n");
   return;

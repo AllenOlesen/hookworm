@@ -1,8 +1,14 @@
 use crate::hook::{self, error::HookError};
 use core::ffi::{self};
-use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE, mmap, mprotect};
-use std::ptr::copy_nonoverlapping;
-use zydis::{Decoder, DecoderMode, Instruction, MachineMode, OperandType, VisibleOperands};
+use libc::{
+    MAP_ANON, MAP_PRIVATE, MMAP_PAGE_ZERO, PROT_EXEC, PROT_READ, PROT_WRITE, memcpy, mmap,
+    mprotect, munmap,
+};
+use std::{ptr::copy_nonoverlapping, slice};
+use zydis::{
+    Decoder, DecoderMode, Instruction, MachineMode, OperandType, VisibleOperands,
+    ffi::EncoderRequest,
+};
 
 const JMP_STUB: [u8; 6] = [
     0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, // jmp [rip+0]
@@ -15,7 +21,7 @@ const HOOK_SAFTEY_MARGIN: usize = 0x10;
 fn get_original_instructions(
     install_address: *mut ffi::c_void,
     hook_len: usize,
-) -> Result<Vec<Instruction<VisibleOperands>>, HookError> {
+) -> Result<(Vec<Instruction<VisibleOperands>>, usize), HookError> {
     // x86_64 instruction size isn't fixed and we could only be partially replacing an instruction
     // We need to decode the instructions and make sure we save off the full instructions that the hook would conflict with
     let decoder = Decoder::new64();
@@ -41,31 +47,91 @@ fn get_original_instructions(
         saved_instructions.push(instr);
     }
 
-    return Err(HookError::ResumeAllocationFailed);
+    println!("Offset to jump back to: {offset:}");
+    return Ok((saved_instructions, offset));
 }
 
-pub fn create_return_stub(orig_instr: Vec<Instruction<VisibleOperands>>)
-{
-    
+pub fn generate_resume_stub(
+    install_address: *mut ffi::c_void,
+    instructions: Vec<Instruction<VisibleOperands>>,
+    offset: usize,
+) -> Result<(*mut ffi::c_void, usize), HookError> {
+    let need_to_encode: bool = false;
+    // Generate a byte array of each fixed up instruction from the passed in vector
+    for instr in instructions {
+        // @todo fixup RIP-relative addresses
+        if instr
+            .attributes
+            .contains(zydis::InstructionAttributes::IS_RELATIVE)
+        {
+            println!("Instruction {instr:} contains relative instruction");
+            todo!();
+        };
+        // If we have to re-encode we set the flag here
+    }
+
+    // Create a u8 vector from the original bytes that we can append the jmp back to
+    let src = unsafe { slice::from_raw_parts(install_address as *const u8, offset) };
+    let mut src = src.to_vec();
+
+    // If we didn't alter any instructions dont waste time re-encoding
+    // If we have to re-encode, save off all the original instructions we can and only re-encode the required ones
+    if need_to_encode {
+        // Duplicate the bytes at src and alter only the required bytes so we copy from a vector rather than the actual install address
+        todo!()
+    }
+
+    // Add the jump
+    src.append(&mut generate_abs_jmp((install_address as usize) + offset));
+
+    // Now we can allocate the placeholder for the saved off instructions
+    let mmapped_ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            offset,
+            PROT_READ | PROT_WRITE | PROT_EXEC,
+            MAP_PRIVATE | MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if mmapped_ptr == libc::MAP_FAILED {
+        println!("failed call to mmap");
+        return Err(HookError::ResumeAllocationFailed);
+    };
+
+    // Copy over the bytes from our src to the mmapped location
+    unsafe { copy_nonoverlapping(src.as_ptr(), mmapped_ptr as *mut u8, src.len()) };
+
+    return Ok((mmapped_ptr, offset));
+}
+
+fn generate_abs_jmp(destination_address: usize) -> Vec<u8> {
+    // Generate the trampoline asm with the target address
+    let mut generated_asm = Vec::from(JMP_STUB.clone());
+
+    // Put the pointer value itself into the stub
+    generated_asm.extend_from_slice(&(destination_address).to_le_bytes());
+
+    return generated_asm; // @todo le/be
 }
 
 pub fn install_inline_hook(
     install_address: *mut ffi::c_void,
     destination_address: *mut ffi::c_void,
 ) -> Result<usize, HookError> {
-    // Generate the trampoline asm with the target address
-    let mut generated_asm = Vec::from(JMP_STUB.clone());
+    let generated_asm = generate_abs_jmp(destination_address as usize);
 
-    // Put the pointer value itself into the stub
-    generated_asm.extend_from_slice(&(destination_address as usize).to_le_bytes()); // @todo le/be
+    // Get all of the original instruction's we need to move to make room for our hook
+    let (orig_instructions, offset) =
+        match get_original_instructions(install_address.clone(), generated_asm.len()) {
+            Ok(result_tuple) => result_tuple,
+            Err(e) => return Err(e),
+        };
 
-    // Get all of the original instruction's we need to move for our hook
-    let orig_instr = match get_original_instructions(install_address.clone(), generated_asm.len()) {
-        Ok(orig_instr) => orig_instr,
-        Err(e) => return Err(e),
-    };
-    
     // Place the original instructions in a new memory segment and fix them up if they're RIP relative
+    let x = generate_resume_stub(install_address, orig_instructions, offset);
+    println!("{x:#?}");
 
     let install_address = install_address as *mut u8;
     println!("About to write to {install_address:?}");
