@@ -5,10 +5,9 @@ use std::ptr::{NonNull, copy_nonoverlapping, null};
 //use std::{fs::set_permissions, slice};
 //num::Wrapping
 const PAGE_LEN: usize = 4096;
-const JMP_STUB: [u8; 9] = [
-    0x48, 0x8B, 0x05, 0x02, 0x00, 0x00, 0x00, // mov rax, [rip+0]
-    0xFF, 0xE0, // jmp rax
-          // 8 byte PTR goes here
+const JMP_STUB: [u8; 6] = [
+    0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, // jmp [rip+0]
+         // PTR to function goes here
 ];
 
 pub struct InlineHook {
