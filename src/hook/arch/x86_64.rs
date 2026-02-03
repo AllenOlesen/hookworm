@@ -1,8 +1,8 @@
 use crate::hook::{self, error::HookError};
 use core::ffi::{self};
 use libc::{
-    MAP_ANON, MAP_PRIVATE, MMAP_PAGE_ZERO, PROT_EXEC, PROT_READ, PROT_WRITE, memcpy, mmap,
-    mprotect, munmap,
+    MAP_ANON, MAP_PRIVATE, MMAP_PAGE_ZERO, PROT_EXEC, PROT_READ, PROT_WRITE, memcpy, memset, mmap,
+    mprotect,
 };
 use std::{ptr::copy_nonoverlapping, slice};
 use zydis::{
@@ -88,7 +88,7 @@ pub fn generate_resume_stub(
     let mmapped_ptr = unsafe {
         mmap(
             std::ptr::null_mut(),
-            offset,
+            src.len(),
             PROT_READ | PROT_WRITE | PROT_EXEC,
             MAP_PRIVATE | MAP_ANON,
             -1,
@@ -101,7 +101,11 @@ pub fn generate_resume_stub(
     };
 
     // Copy over the bytes from our src to the mmapped location
-    unsafe { copy_nonoverlapping(src.as_ptr(), mmapped_ptr as *mut u8, src.len()) };
+    unsafe {
+        // @todo, dont use memset to zero init, create a zero buffer of the same length
+        memset(mmapped_ptr, 0, src.len());
+        copy_nonoverlapping(src.as_ptr(), mmapped_ptr as *mut u8, src.len())
+    };
 
     return Ok((mmapped_ptr, offset));
 }
