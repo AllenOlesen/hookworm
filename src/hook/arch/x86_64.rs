@@ -1,3 +1,4 @@
+use crate::hook::error::HookError;
 use core::ffi::{self};
 use std::ptr::copy_nonoverlapping;
 const JMP_STUB: [u8; 6] = [
@@ -8,7 +9,7 @@ const JMP_STUB: [u8; 6] = [
 pub fn install_inline_hook(
     install_address: *mut ffi::c_void,
     destination_address: *mut ffi::c_void,
-) -> i32 {
+) -> Result<usize, HookError> {
     // Generate the trampoline asm with the target address
     let mut generated_asm = Vec::from(JMP_STUB.clone());
     println!("Stub: {generated_asm:#X?}");
@@ -23,5 +24,5 @@ pub fn install_inline_hook(
         copy_nonoverlapping(generated_asm.as_ptr(), install_address, generated_asm.len());
         //            core::arch::asm!(".byte 0xcc");
     }
-    return 0;
+    return Ok(5);
 }

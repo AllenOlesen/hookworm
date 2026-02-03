@@ -1,6 +1,8 @@
 mod arch;
+mod error;
 use core::ffi::{self};
 use errno::errno;
+pub use error::*;
 use libc::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use std::ptr::{NonNull, copy_nonoverlapping, null};
 //use std::{fs::set_permissions, slice};
@@ -11,27 +13,43 @@ pub struct InlineHook {
     function_name: String,
     installed: bool, // Is the original function actively patched
     active: bool, // Is the patch on the original function directing to just resume the function, or into our destination
-    overwrite_size: u64,
+    overwrite_size: usize,
     intercept_address: *mut ffi::c_void, // Where we are actually placing the hook and intercepting control flow
     destination_address: *mut ffi::c_void, // The place the intercept will jump to when the hook is active
     resume_address: *mut ffi::c_void, // Where the replaced bytes of the function are saved + the jump to return to the original code
 }
 
 impl InlineHook {
-    // Find the page boundary because mprotect needs a page aligned address
     fn install(
         &mut self,
         install_address: *mut ffi::c_void,
         destination_address: *mut ffi::c_void,
-    ) {
+    ) -> Result<(), HookError> {
+        // Find the page boundary because mprotect needs a page aligned address
         let addr = install_address as usize;
         let page_boundary = (addr & !(PAGE_LEN - 1)) as *mut ffi::c_void;
         println!("calculated page boundary is: {page_boundary:?}");
         // @todo save off and restore perms
         set_permissions(page_boundary, PROT_READ | PROT_EXEC | PROT_WRITE);
         println!("Successfully set permissions to RWX");
-        arch::install_inline_hook(install_address, destination_address);
-        return;
+
+        // Call the architecture specific inline hook functionality
+        let result = match arch::install_inline_hook(install_address, destination_address) {
+            Ok(result) => {
+                println!("Installed hook of size: {result:}");
+                result
+            }
+            Err(e) => {
+                println!("Failed to install hook {e:?}");
+                return Err(e);
+            }
+        };
+
+        // Update the struct to show the installed & active status
+        self.installed = true;
+        self.active = true;
+        self.overwrite_size = result;
+        return Ok(());
     }
 }
 
