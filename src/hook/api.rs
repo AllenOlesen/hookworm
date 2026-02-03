@@ -61,7 +61,10 @@ pub fn set_permissions(address: *mut ffi::c_void, flags: i32) {
     }
 }
 
-pub fn install_single_hook(func_name: String) -> Result<InlineHook, i32> {
+pub fn install_single_hook(
+    func_name: String,
+    destination: *mut ffi::c_void,
+) -> Result<InlineHook, i32> {
     // We can create this struct that we will update as we progress through each stage
     let mut this_hook = InlineHook {
         function_name: func_name,
@@ -95,28 +98,8 @@ pub fn install_single_hook(func_name: String) -> Result<InlineHook, i32> {
     println!("Found {:} @ {func_addr:?}", this_hook.function_name);
 
     // Next, set the permissions as required
-    this_hook.install_hook(func_addr, rust_hook as *mut ffi::c_void);
+    this_hook.install_hook(func_addr, destination);
     return Err(-1);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_hook() {
-    println!("In hooked Rust func!!");
-    return;
-}
-
-// Entry point to install the hooks when loaded via dlopen or some other dynamic loader
-#[unsafe(no_mangle)]
-pub extern "C" fn install_hooks_from_c() -> ffi::c_int {
-    println!("In Rust, installing hooks");
-    let func_name = String::from("hook_me");
-    let install_hook_result = install_single_hook(func_name);
-
-    let mut single_hook = match install_hook_result {
-        Ok(hook) => hook,
-        Err(e) => return e,
-    };
-    return 0;
 }
 
 // #[cfg(test)]
