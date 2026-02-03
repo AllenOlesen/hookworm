@@ -4,4 +4,5 @@ pub enum HookError {
     InstructionDecodeFailed,
     RelocationUnsupported,
     MemoryProtectionFailed,
+    ResumeAllocationFailed,
 }
