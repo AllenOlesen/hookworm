@@ -122,7 +122,7 @@ fn generate_abs_jmp(destination_address: usize) -> Vec<u8> {
 
 pub fn install_inline_hook(
     install_address: *mut ffi::c_void,
-    destination_address: *mut ffi::c_void,
+    destination_address: *const ffi::c_void,
 ) -> Result<usize, HookError> {
     let generated_asm = generate_abs_jmp(destination_address as usize);
 

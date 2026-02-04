@@ -12,7 +12,7 @@ pub extern "C" fn rust_hook() {
 pub extern "C" fn install_hooks_from_c() -> ffi::c_int {
     println!("In Rust, installing hooks");
     let func_name = String::from("hook_me");
-    let install_hook_result = hook::install_inline_hook(func_name, rust_hook as *mut ffi::c_void);
+    let install_hook_result = hook::install_inline_hook(func_name, rust_hook as *const ffi::c_void);
 
     let mut single_hook = match install_hook_result {
         Ok(hook) => hook,

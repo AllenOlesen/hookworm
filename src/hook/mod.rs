@@ -23,7 +23,7 @@ impl InlineHook {
     fn install(
         &mut self,
         install_address: *mut ffi::c_void,
-        destination_address: *mut ffi::c_void,
+        destination_address: *const ffi::c_void,
     ) -> Result<(), HookError> {
         // Find the page boundary because mprotect needs a page aligned address
         let addr = install_address as usize;
@@ -63,7 +63,7 @@ pub fn set_permissions(address: *mut ffi::c_void, flags: i32) {
 
 pub fn install_inline_hook(
     func_name: String,
-    destination: *mut ffi::c_void,
+    destination: *const ffi::c_void,
 ) -> Result<InlineHook, i32> {
     // We can create this struct that we will update as we progress through each stage
     let mut this_hook = InlineHook {
