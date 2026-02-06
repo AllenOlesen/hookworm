@@ -10,17 +10,17 @@ use std::ptr::{NonNull, copy_nonoverlapping, null};
 const PAGE_LEN: usize = 4096;
 
 pub struct InlineHook {
-    function_name: String,
-    installed: bool, // Is the original function actively patched
-    active: bool, // Is the patch on the original function directing to just resume the function, or into our destination
+    pub function_name: String,
+    pub installed: bool, // Is the original function actively patched
+    pub active: bool, // Is the patch on the original function directing to just resume the function, or into our destination
     overwrite_size: usize,
     intercept_address: *mut ffi::c_void, // Where we are actually placing the hook and intercepting control flow
-    destination_address: *mut ffi::c_void, // The place the intercept will jump to when the hook is active
+    destination_address: *const ffi::c_void, // The place the intercept will jump to when the hook is active
     resume_address: *mut ffi::c_void, // Where the replaced bytes of the function are saved + the jump to return to the original code
 }
 
 impl InlineHook {
-    fn install(
+    pub fn install(
         &mut self,
         install_address: *mut ffi::c_void,
         destination_address: *const ffi::c_void,
@@ -34,22 +34,41 @@ impl InlineHook {
         println!("Successfully set permissions to RWX");
 
         // Call the architecture specific inline hook functionality
-        let result = match arch::install_inline_hook(install_address, destination_address) {
+        //self.intercept_address = install_address;
+        //self.destination_address = destination_address;
+        let result =
+            match arch::install_inline_hook(install_address.clone(), destination_address.clone()) {
+                Ok(result) => {
+                    println!("Successfully installed hook");
+                    result
+                }
+                Err(e) => {
+                    println!("Failed to install hook {e:?}");
+                    return Err(e);
+                }
+            };
+
+        // Update the struct to show the installed & active status
+        self.installed = true;
+        self.active = true;
+        self.intercept_address = install_address;
+        self.destination_address = destination_address;
+        self.resume_address = result.0;
+        self.overwrite_size = result.1;
+        return Ok(());
+    }
+
+    pub fn disable(&mut self) -> Result<(), HookError> {
+        match arch::update_inline_hook(self.intercept_address, self.resume_address) {
             Ok(result) => {
                 println!("Installed hook of size: {result:}");
-                result
+                Ok(())
             }
             Err(e) => {
                 println!("Failed to install hook {e:?}");
                 return Err(e);
             }
-        };
-
-        // Update the struct to show the installed & active status
-        self.installed = true;
-        self.active = true;
-        self.overwrite_size = result;
-        return Ok(());
+        }
     }
 }
 
@@ -99,7 +118,7 @@ pub fn install_inline_hook(
 
     // Next, set the permissions as required
     this_hook.install(func_addr, destination);
-    return Err(-1);
+    return Ok(this_hook);
 }
 
 // #[cfg(test)]

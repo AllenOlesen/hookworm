@@ -123,7 +123,7 @@ fn generate_abs_jmp(destination_address: usize) -> Vec<u8> {
 pub fn install_inline_hook(
     install_address: *mut ffi::c_void,
     destination_address: *const ffi::c_void,
-) -> Result<usize, HookError> {
+) -> Result<(*mut ffi::c_void, usize), HookError> {
     let generated_asm = generate_abs_jmp(destination_address as usize);
 
     // Get all of the original instruction's we need to move to make room for our hook
@@ -134,8 +134,9 @@ pub fn install_inline_hook(
         };
 
     // Place the original instructions in a new memory segment and fix them up if they're RIP relative
-    let x = generate_resume_stub(install_address, orig_instructions, offset);
-    println!("{x:#?}");
+    let (resume_address, size) = generate_resume_stub(install_address, orig_instructions, offset)
+        .expect("Failed to create resume stub");
+    println!("Resume placed @ {resume_address:#?} with size {size:#}");
 
     let install_address = install_address as *mut u8;
     println!("About to write to {install_address:?}");
@@ -143,7 +144,22 @@ pub fn install_inline_hook(
     // Write the stub
     unsafe {
         copy_nonoverlapping(generated_asm.as_ptr(), install_address, generated_asm.len());
-        //            core::arch::asm!(".byte 0xcc");
+    }
+    return Ok((resume_address, size));
+}
+
+pub fn update_inline_hook(
+    install_address: *mut ffi::c_void,
+    destination_address: *const ffi::c_void,
+) -> Result<usize, HookError> {
+    // Skip past the JMP stub and just update the address after it
+    let offset = JMP_STUB.len();
+    let offset = (install_address as usize) + offset;
+
+    let mut addr = Vec::new();
+    addr.extend_from_slice(&(destination_address as usize).to_le_bytes());
+    unsafe {
+        copy_nonoverlapping(addr.as_ptr(), offset as *mut u8, addr.len());
     }
     return Ok(5);
 }

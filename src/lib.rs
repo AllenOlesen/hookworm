@@ -7,16 +7,44 @@ pub extern "C" fn rust_hook() {
     return;
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn disable_hook_from_c(
+    hook: *mut hook::InlineHook,
+) -> *const hook::InlineHook {
+    assert!(!hook.is_null());
+    println!("Disabling hook: {:}", (*hook).function_name);
+
+    match (*hook).disable() {
+        Ok(_) => {
+            //println!("Successfully disabled hook {:}", (*hook).function_name);
+            hook
+        }
+        Err(e) => {
+            println!("Failed to install hook {e:?}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
 // Entry point to install the hooks when loaded via dlopen or some other dynamic loader
 #[unsafe(no_mangle)]
-pub extern "C" fn install_hooks_from_c() -> ffi::c_int {
+pub extern "C" fn install_hooks_from_c() -> *const hook::InlineHook {
     println!("In Rust, installing hooks");
     let func_name = String::from("hook_me");
     let install_hook_result = hook::install_inline_hook(func_name, rust_hook as *const ffi::c_void);
 
-    let mut single_hook = match install_hook_result {
-        Ok(hook) => hook,
-        Err(e) => return e,
-    };
-    return 0;
+    match install_hook_result {
+        Ok(hook) => {
+            println!(
+                "Successfully installed hook on function {:}",
+                hook.function_name
+            );
+            let object = Box::new(hook);
+            Box::into_raw(object)
+        }
+        Err(e) => {
+            println!("Failed to install hook {e:?}");
+            std::ptr::null_mut()
+        }
+    }
 }
