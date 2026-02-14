@@ -12,16 +12,19 @@ pub unsafe extern "C" fn disable_hook_from_c(
     hook: *mut hook::InlineHook,
 ) -> *const hook::InlineHook {
     assert!(!hook.is_null());
-    println!("Disabling hook: {:}", (*hook).function_name);
+    // Keep it all in an unsafe block without transferring the object so we can just return the same pointer to the caller
+    unsafe {
+        println!("Disabling hook: {:}", (*hook).function_name);
 
-    match (*hook).disable() {
-        Ok(_) => {
-            //println!("Successfully disabled hook {:}", (*hook).function_name);
-            hook
-        }
-        Err(e) => {
-            println!("Failed to install hook {e:?}");
-            std::ptr::null_mut()
+        match (*hook).disable() {
+            Ok(_) => {
+                println!("Successfully disabled hook {:}", (*hook).function_name);
+                hook
+            }
+            Err(e) => {
+                println!("Failed to install hook {e:?}");
+                std::ptr::null_mut()
+            }
         }
     }
 }
