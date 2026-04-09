@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-libloading = "0.8"
 anyhow = "1.0.102"
 
 [target.'cfg(unix)'.dependencies]
+libloading = "0.8"
 libc = "0.2"
 errno = "0.3"
 
