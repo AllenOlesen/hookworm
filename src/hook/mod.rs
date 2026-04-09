@@ -1,3 +1,4 @@
+// @todo replace all println! usage with the log crate — a library should not write to stdout
 mod arch;
 use anyhow::{Context, anyhow};
 use errno::errno;
@@ -21,10 +22,11 @@ impl InlineHook {
         destination_address: *const u8,
     ) -> anyhow::Result<()> {
         // Find the page boundary because mprotect needs a page aligned address
+        // @todo handle hooks that span two pages — if install_address + hook_size crosses a page boundary, mprotect both pages
         let addr = install_address as usize;
         let page_boundary = (addr & !(PAGE_LEN - 1)) as *mut u8;
         println!("calculated page boundary is: {page_boundary:?}");
-        // @todo save off and restore perms
+        // @todo save off original permissions and restore to R|X after the hook write completes
         unsafe { set_permissions(page_boundary, PROT_READ | PROT_EXEC | PROT_WRITE) }
             .context("failed to set RWX permissions on target page")?;
         println!("Successfully set permissions to RWX");

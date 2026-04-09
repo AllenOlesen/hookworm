@@ -10,7 +10,7 @@ const JMP_STUB: [u8; 6] = [
 ];
 
 // This is how many bytes we read past the install location to ensure we read all of the last instruction
-const HOOK_SAFTEY_MARGIN: usize = 0x10;
+const HOOK_SAFETY_MARGIN: usize = 0x10;
 
 fn get_original_instructions(
     install_address: *mut u8,
@@ -23,7 +23,7 @@ fn get_original_instructions(
     let mut offset: usize = 0;
     let bytes = unsafe {
         // Get the bytes that we will replace plus some margin
-        std::slice::from_raw_parts(install_address, hook_len + HOOK_SAFTEY_MARGIN)
+        std::slice::from_raw_parts(install_address, hook_len + HOOK_SAFETY_MARGIN)
     };
     // Loop through the instructions until we have passed where the end of our hook will live
     while offset < hook_len {
@@ -125,6 +125,7 @@ pub fn install_inline_hook(
     Ok((resume_address, size))
 }
 
+// @todo add safety checks — verify the hook is actually installed before writing, to avoid silent memory corruption
 pub fn update_inline_hook(
     install_address: *mut u8,
     destination_address: *const u8,
