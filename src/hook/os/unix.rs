@@ -2,7 +2,9 @@ use anyhow::{Context, anyhow};
 use errno::errno;
 use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
 
-const PAGE_LEN: usize = 4096;
+fn page_size() -> usize {
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+}
 
 /// Set memory permissions on the page containing `address`.
 ///
@@ -10,7 +12,7 @@ const PAGE_LEN: usize = 4096;
 /// `address` must be a valid page-aligned pointer.
 pub unsafe fn set_permissions_rwx(address: *mut u8) -> anyhow::Result<()> {
     let return_value =
-        unsafe { libc::mprotect(address.cast(), PAGE_LEN, PROT_READ | PROT_EXEC | PROT_WRITE) };
+        unsafe { libc::mprotect(address.cast(), page_size(), PROT_READ | PROT_EXEC | PROT_WRITE) };
     if return_value != 0 {
         return Err(anyhow!(
             "mprotect failed with return {return_value}: errno {}",
@@ -50,8 +52,9 @@ pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
 
 /// Calculate the page boundary for a given address.
 pub fn page_boundary(address: *mut u8) -> *mut u8 {
+    let page_len = page_size();
     let addr = address as usize;
-    (addr & !(PAGE_LEN - 1)) as *mut u8
+    (addr & !(page_len - 1)) as *mut u8
 }
 
 /// Resolve a symbol by name in the current process.

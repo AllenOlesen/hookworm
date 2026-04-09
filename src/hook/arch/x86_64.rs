@@ -3,6 +3,11 @@ use anyhow::Context;
 use std::{ptr::copy_nonoverlapping, slice};
 use zydis::{Decoder, Instruction, VisibleOperands};
 
+pub struct HookInstallResult {
+    pub resume_address: *mut u8,
+    pub overwrite_size: usize,
+}
+
 const JMP_STUB: [u8; 6] = [
     0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, // jmp [rip+0]
          // PTR to function goes here
@@ -43,7 +48,7 @@ fn get_original_instructions(
     Ok((saved_instructions, offset))
 }
 
-pub fn generate_resume_stub(
+fn generate_resume_stub(
     install_address: *mut u8,
     instructions: Vec<Instruction<VisibleOperands>>,
     offset: usize,
@@ -85,7 +90,7 @@ fn generate_abs_jmp(destination_address: usize) -> Vec<u8> {
 pub fn install_inline_hook(
     install_address: *mut u8,
     destination_address: *const u8,
-) -> anyhow::Result<(*mut u8, usize)> {
+) -> anyhow::Result<HookInstallResult> {
     let generated_asm = generate_abs_jmp(destination_address as usize);
 
     // Get all of the original instruction's we need to move to make room for our hook
@@ -94,10 +99,10 @@ pub fn install_inline_hook(
             .context("failed to get original instructions")?;
 
     // Place the original instructions in a new memory segment and fix them up if they're RIP relative
-    let (resume_address, size) =
+    let (resume_address, overwrite_size) =
         generate_resume_stub(install_address, orig_instructions, offset)
             .context("failed to create resume stub")?;
-    println!("Resume placed @ {resume_address:#?} with size {size:#}");
+    println!("Resume placed @ {resume_address:#?} with size {overwrite_size:#}");
 
     println!("About to write to {install_address:?}");
 
@@ -105,7 +110,10 @@ pub fn install_inline_hook(
     unsafe {
         copy_nonoverlapping(generated_asm.as_ptr(), install_address, generated_asm.len());
     }
-    Ok((resume_address, size))
+    Ok(HookInstallResult {
+        resume_address,
+        overwrite_size,
+    })
 }
 
 // @todo add safety checks — verify the hook is actually installed before writing, to avoid silent memory corruption

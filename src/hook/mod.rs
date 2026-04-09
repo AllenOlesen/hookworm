@@ -14,11 +14,26 @@ pub struct InlineHook {
 }
 
 impl InlineHook {
+
+    fn new(name: String) -> Self {
+        InlineHook {
+            function_name: name,
+            intercept_address: std::ptr::null_mut(),
+            installed: false,
+            destination_address: std::ptr::null(),
+            active: false,
+            resume_address: std::ptr::null_mut(),
+            overwrite_size: 0,
+        }
+    }
+    
     pub fn install(
         &mut self,
         install_address: *mut u8,
         destination_address: *const u8,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.installed, "hook is already installed");
+
         // Find the page boundary because mprotect needs a page aligned address
         // @todo handle hooks that span two pages — if install_address + hook_size crosses a page boundary, protect both pages
         let page_boundary = os::page_boundary(install_address);
@@ -38,8 +53,8 @@ impl InlineHook {
         self.active = true;
         self.intercept_address = install_address;
         self.destination_address = destination_address;
-        self.resume_address = result.0;
-        self.overwrite_size = result.1;
+        self.resume_address = result.resume_address;
+        self.overwrite_size = result.overwrite_size;
         Ok(())
     }
 
@@ -68,22 +83,8 @@ pub fn install_inline_hook(
     func_name: String,
     destination: *const u8,
 ) -> anyhow::Result<InlineHook> {
-    let func_addr = resolve_symbol(&func_name)
-        .context(format!("failed to resolve symbol '{func_name}'"))?;
-
-    let mut hook = InlineHook {
-        function_name: func_name,
-        intercept_address: std::ptr::null_mut(),
-        installed: false,
-        destination_address: std::ptr::null(),
-        active: false,
-        resume_address: std::ptr::null_mut(),
-        overwrite_size: 0,
-    };
-
-    hook.install(func_addr, destination)
-        .context(format!("failed to install hook on {:}", hook.function_name))?;
-    Ok(hook)
+    let func_addr = resolve_symbol(&func_name)?;
+    install_inline_hook_at(func_name, func_addr, destination)
 }
 
 /// Install a hook directly at a known address, without symbol resolution.
@@ -92,16 +93,7 @@ pub fn install_inline_hook_at(
     target: *mut u8,
     destination: *const u8,
 ) -> anyhow::Result<InlineHook> {
-    let mut hook = InlineHook {
-        function_name: name,
-        intercept_address: std::ptr::null_mut(),
-        installed: false,
-        destination_address: std::ptr::null(),
-        active: false,
-        resume_address: std::ptr::null_mut(),
-        overwrite_size: 0,
-    };
-
+    let mut hook = InlineHook::new(name);
     hook.install(target, destination)
         .context(format!("failed to install hook on {:}", hook.function_name))?;
     Ok(hook)
