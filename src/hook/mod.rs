@@ -1,8 +1,6 @@
 mod arch;
-mod error;
 use anyhow::{Context, anyhow};
 use errno::errno;
-pub use error::*;
 use libc::{PROT_EXEC, PROT_READ, PROT_WRITE};
 const PAGE_LEN: usize = 4096;
 

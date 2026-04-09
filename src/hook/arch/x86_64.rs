@@ -1,5 +1,5 @@
-use crate::hook::error::HookError;
 use anyhow::Context;
+use errno::errno;
 use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE, mmap};
 use std::{ptr::copy_nonoverlapping, slice};
 use zydis::{Decoder, Instruction, VisibleOperands};
@@ -78,7 +78,7 @@ pub fn generate_resume_stub(
         )
     };
     if mmapped_ptr == libc::MAP_FAILED {
-        return Err(HookError::ResumeAllocationFailed.into());
+        return Err(anyhow::anyhow!("mmap failed for resume stub: errno {}", errno().0));
     }
     let mmapped_ptr = mmapped_ptr as *mut u8;
 
