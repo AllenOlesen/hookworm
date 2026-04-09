@@ -40,7 +40,7 @@ fn test_install_and_call() {
     assert_eq!(test_target_install(), ORIGINAL_RESULT);
 
     let _hook = hook::install_inline_hook(
-        String::from("test_target_install"),
+        "test_target_install",
         test_destination as *const u8,
     )
     .expect("failed to install hook");
@@ -55,7 +55,7 @@ fn test_install_and_call() {
 #[test]
 fn test_disable_resumes_original() {
     let mut hook = hook::install_inline_hook(
-        String::from("test_target_disable"),
+        "test_target_disable",
         test_destination as *const u8,
     )
     .expect("failed to install hook");
@@ -74,7 +74,7 @@ fn test_disable_resumes_original() {
 #[test]
 fn test_disable_twice_returns_error() {
     let mut hook = hook::install_inline_hook(
-        String::from("test_target_disable_twice"),
+        "test_target_disable_twice",
         test_destination as *const u8,
     )
     .expect("failed to install hook");

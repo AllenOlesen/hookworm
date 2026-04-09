@@ -17,7 +17,7 @@ const JMP_STUB: [u8; 6] = [
 const HOOK_SAFETY_MARGIN: usize = 0x10;
 
 fn get_original_instructions(
-    install_address: *mut u8,
+    install_address: *const u8,
     hook_len: usize,
 ) -> anyhow::Result<(Vec<Instruction<VisibleOperands>>, usize)> {
     // x86_64 instruction size isn't fixed and we could only be partially replacing an instruction
@@ -49,7 +49,7 @@ fn get_original_instructions(
 }
 
 fn generate_resume_stub(
-    install_address: *mut u8,
+    install_address: *const u8,
     instructions: Vec<Instruction<VisibleOperands>>,
     offset: usize,
 ) -> anyhow::Result<(*const u8, usize)> {

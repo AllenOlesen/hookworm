@@ -3,8 +3,10 @@ mod arch;
 mod os;
 use anyhow::Context;
 
+// @todo implement Drop to munmap the resume stub and restore original bytes
+// @todo implement enable() to re-activate a disabled hook
 pub struct InlineHook {
-    pub function_name: String,
+    function_name: String,
     installed: bool, // Is the original function actively patched
     active: bool, // Is the patch on the original function directing to just resume the function, or into our destination
     overwrite_size: usize,
@@ -25,6 +27,10 @@ impl InlineHook {
             resume_address: std::ptr::null(),
             overwrite_size: 0,
         }
+    }
+
+    pub fn function_name(&self) -> &str {
+        &self.function_name
     }
 
     pub fn is_installed(&self) -> bool {
@@ -89,20 +95,20 @@ pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
 
 /// Convenience function that resolves a symbol by name and installs a hook on it.
 pub fn install_inline_hook(
-    func_name: String,
+    func_name: &str,
     destination: *const u8,
 ) -> anyhow::Result<InlineHook> {
-    let func_addr = resolve_symbol(&func_name)?;
+    let func_addr = resolve_symbol(func_name)?;
     install_inline_hook_at(func_name, func_addr, destination)
 }
 
 /// Install a hook directly at a known address, without symbol resolution.
 pub fn install_inline_hook_at(
-    name: String,
+    name: &str,
     target: *mut u8,
     destination: *const u8,
 ) -> anyhow::Result<InlineHook> {
-    let mut hook = InlineHook::new(name);
+    let mut hook = InlineHook::new(name.to_string());
     hook.install(target, destination)
         .context(format!("failed to install hook on {:}", hook.function_name))?;
     Ok(hook)
