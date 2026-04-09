@@ -15,4 +15,3 @@ zydis = {version = "4.1.1", features =["encoder"]}
 
 [lib]
 name = "rusthook"
-crate-type = ["cdylib"]
