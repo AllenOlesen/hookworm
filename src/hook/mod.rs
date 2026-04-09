@@ -54,12 +54,24 @@ impl InlineHook {
 }
 
 
+/// Resolve a symbol name to its address in the current process.
+/// @todo support noninline function hooking
+pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
+    let func_addr = os::resolve_symbol(func_name)
+        .context(format!("failed to resolve symbol '{func_name}'"))?;
+    println!("Resolved {func_name:} @ {func_addr:?}");
+    Ok(func_addr)
+}
+
+/// Convenience function that resolves a symbol by name and installs a hook on it.
 pub fn install_inline_hook(
     func_name: String,
     destination: *const u8,
 ) -> anyhow::Result<InlineHook> {
-    // We can create this struct that we will update as we progress through each stage
-    let mut this_hook = InlineHook {
+    let func_addr = resolve_symbol(&func_name)
+        .context(format!("failed to resolve symbol '{func_name}'"))?;
+
+    let mut hook = InlineHook {
         function_name: func_name,
         intercept_address: std::ptr::null_mut(),
         installed: false,
@@ -69,31 +81,28 @@ pub fn install_inline_hook(
         overwrite_size: 0,
     };
 
-    // First, resolve this name to a location
-    // @todo support noninline function hooking
+    hook.install(func_addr, destination)
+        .context(format!("failed to install hook on {:}", hook.function_name))?;
+    Ok(hook)
+}
 
-    // For now, this means we load the current binary
-    // @todo make this a generic load lib function
-    let lib = libloading::os::unix::Library::this();
-
-    // Convert the String passed in into a null terminated C compatible representation
-    let c_string_name = std::ffi::CString::new(this_hook.function_name.clone())
-        .context("failed to create CString from function name")?;
-    let c_string_name = c_string_name.as_bytes_with_nul();
-
-    let func_addr = unsafe {
-        // Note that the signature doesn't actually matter since we will never be calling this function in reality, it's just immediately converted into a raw ptr
-        let func_to_hook: libloading::os::unix::Symbol<unsafe extern "C" fn()> = lib
-            .get(c_string_name)
-            .context("failed to find symbol")?;
-        func_to_hook.as_raw_ptr() as *mut u8
+/// Install a hook directly at a known address, without symbol resolution.
+pub fn install_inline_hook_at(
+    name: String,
+    target: *mut u8,
+    destination: *const u8,
+) -> anyhow::Result<InlineHook> {
+    let mut hook = InlineHook {
+        function_name: name,
+        intercept_address: std::ptr::null_mut(),
+        installed: false,
+        destination_address: std::ptr::null(),
+        active: false,
+        resume_address: std::ptr::null_mut(),
+        overwrite_size: 0,
     };
 
-    println!("Found {:} @ {func_addr:?}", this_hook.function_name);
-
-    // Next, set the permissions as required
-    this_hook
-        .install(func_addr, destination)
-        .context(format!("failed to install hook on {:}", this_hook.function_name))?;
-    Ok(this_hook)
+    hook.install(target, destination)
+        .context(format!("failed to install hook on {:}", hook.function_name))?;
+    Ok(hook)
 }

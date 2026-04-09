@@ -1,4 +1,4 @@
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use errno::errno;
 use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
 
@@ -52,4 +52,24 @@ pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
 pub fn page_boundary(address: *mut u8) -> *mut u8 {
     let addr = address as usize;
     (addr & !(PAGE_LEN - 1)) as *mut u8
+}
+
+/// Resolve a symbol by name in the current process.
+pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
+    let lib = libloading::os::unix::Library::this();
+
+    // Convert into a null terminated C compatible representation
+    let c_string_name = std::ffi::CString::new(func_name)
+        .context("failed to create CString from function name")?;
+    let c_string_name = c_string_name.as_bytes_with_nul();
+
+    let func_addr = unsafe {
+        // Note that the signature doesn't actually matter since we will never be calling this function in reality, it's just immediately converted into a raw ptr
+        let func_to_hook: libloading::os::unix::Symbol<unsafe extern "C" fn()> = lib
+            .get(c_string_name)
+            .context("failed to find symbol")?;
+        func_to_hook.as_raw_ptr() as *mut u8
+    };
+
+    Ok(func_addr)
 }
