@@ -1,6 +1,5 @@
 use crate::hook::error::HookError;
 use anyhow::Context;
-use core::ffi::{self};
 use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE, mmap};
 use std::{ptr::copy_nonoverlapping, slice};
 use zydis::{Decoder, Instruction, VisibleOperands};
@@ -14,7 +13,7 @@ const JMP_STUB: [u8; 6] = [
 const HOOK_SAFTEY_MARGIN: usize = 0x10;
 
 fn get_original_instructions(
-    install_address: *mut ffi::c_void,
+    install_address: *mut u8,
     hook_len: usize,
 ) -> anyhow::Result<(Vec<Instruction<VisibleOperands>>, usize)> {
     // x86_64 instruction size isn't fixed and we could only be partially replacing an instruction
@@ -24,7 +23,7 @@ fn get_original_instructions(
     let mut offset: usize = 0;
     let bytes = unsafe {
         // Get the bytes that we will replace plus some margin
-        std::slice::from_raw_parts(install_address as *mut u8, hook_len + HOOK_SAFTEY_MARGIN)
+        std::slice::from_raw_parts(install_address, hook_len + HOOK_SAFTEY_MARGIN)
     };
     // Loop through the instructions until we have passed where the end of our hook will live
     while offset < hook_len {
@@ -46,10 +45,10 @@ fn get_original_instructions(
 }
 
 pub fn generate_resume_stub(
-    install_address: *mut ffi::c_void,
+    install_address: *mut u8,
     instructions: Vec<Instruction<VisibleOperands>>,
     offset: usize,
-) -> anyhow::Result<(*mut ffi::c_void, usize)> {
+) -> anyhow::Result<(*mut u8, usize)> {
     // Verify none of the displaced instructions use RIP-relative addressing
     for instr in &instructions {
         anyhow::ensure!(
@@ -61,7 +60,7 @@ pub fn generate_resume_stub(
     }
 
     // Create a u8 vector from the original bytes that we can append the jmp back to
-    let src = unsafe { slice::from_raw_parts(install_address as *const u8, offset) };
+    let src = unsafe { slice::from_raw_parts(install_address, offset) };
     let mut src = src.to_vec();
 
     // Append the jump back to the original function (past the hook)
@@ -81,9 +80,10 @@ pub fn generate_resume_stub(
     if mmapped_ptr == libc::MAP_FAILED {
         return Err(HookError::ResumeAllocationFailed.into());
     }
+    let mmapped_ptr = mmapped_ptr as *mut u8;
 
     unsafe {
-        copy_nonoverlapping(src.as_ptr(), mmapped_ptr as *mut u8, src.len());
+        copy_nonoverlapping(src.as_ptr(), mmapped_ptr, src.len());
     }
 
     Ok((mmapped_ptr, offset))
@@ -100,9 +100,9 @@ fn generate_abs_jmp(destination_address: usize) -> Vec<u8> {
 }
 
 pub fn install_inline_hook(
-    install_address: *mut ffi::c_void,
-    destination_address: *const ffi::c_void,
-) -> anyhow::Result<(*mut ffi::c_void, usize)> {
+    install_address: *mut u8,
+    destination_address: *const u8,
+) -> anyhow::Result<(*mut u8, usize)> {
     let generated_asm = generate_abs_jmp(destination_address as usize);
 
     // Get all of the original instruction's we need to move to make room for our hook
@@ -116,7 +116,6 @@ pub fn install_inline_hook(
             .context("failed to create resume stub")?;
     println!("Resume placed @ {resume_address:#?} with size {size:#}");
 
-    let install_address = install_address as *mut u8;
     println!("About to write to {install_address:?}");
 
     // Write the stub
@@ -127,8 +126,8 @@ pub fn install_inline_hook(
 }
 
 pub fn update_inline_hook(
-    install_address: *mut ffi::c_void,
-    destination_address: *const ffi::c_void,
+    install_address: *mut u8,
+    destination_address: *const u8,
 ) -> anyhow::Result<()> {
     // Skip past the JMP stub and just update the address after it
     let offset = JMP_STUB.len();

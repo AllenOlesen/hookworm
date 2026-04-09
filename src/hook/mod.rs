@@ -1,7 +1,6 @@
 mod arch;
 mod error;
 use anyhow::{Context, anyhow};
-use core::ffi::{self};
 use errno::errno;
 pub use error::*;
 use libc::{PROT_EXEC, PROT_READ, PROT_WRITE};
@@ -12,20 +11,20 @@ pub struct InlineHook {
     pub installed: bool, // Is the original function actively patched
     pub active: bool, // Is the patch on the original function directing to just resume the function, or into our destination
     overwrite_size: usize,
-    intercept_address: *mut ffi::c_void, // Where we are actually placing the hook and intercepting control flow
-    destination_address: *const ffi::c_void, // The place the intercept will jump to when the hook is active
-    resume_address: *mut ffi::c_void, // Where the replaced bytes of the function are saved + the jump to return to the original code
+    intercept_address: *mut u8, // Where we are actually placing the hook and intercepting control flow
+    destination_address: *const u8, // The place the intercept will jump to when the hook is active
+    resume_address: *mut u8, // Where the replaced bytes of the function are saved + the jump to return to the original code
 }
 
 impl InlineHook {
     pub fn install(
         &mut self,
-        install_address: *mut ffi::c_void,
-        destination_address: *const ffi::c_void,
+        install_address: *mut u8,
+        destination_address: *const u8,
     ) -> anyhow::Result<()> {
         // Find the page boundary because mprotect needs a page aligned address
         let addr = install_address as usize;
-        let page_boundary = (addr & !(PAGE_LEN - 1)) as *mut ffi::c_void;
+        let page_boundary = (addr & !(PAGE_LEN - 1)) as *mut u8;
         println!("calculated page boundary is: {page_boundary:?}");
         // @todo save off and restore perms
         unsafe { set_permissions(page_boundary, PROT_READ | PROT_EXEC | PROT_WRITE) }
@@ -59,8 +58,8 @@ impl InlineHook {
 
 /// # Safety
 /// `address` must be a valid page-aligned pointer.
-pub unsafe fn set_permissions(address: *mut ffi::c_void, flags: i32) -> anyhow::Result<()> {
-    let return_value = unsafe { libc::mprotect(address, PAGE_LEN, flags) };
+pub unsafe fn set_permissions(address: *mut u8, flags: i32) -> anyhow::Result<()> {
+    let return_value = unsafe { libc::mprotect(address.cast(), PAGE_LEN, flags) };
     if return_value != 0 {
         return Err(anyhow!(
             "mprotect failed with return {return_value}: errno {}",
@@ -72,14 +71,14 @@ pub unsafe fn set_permissions(address: *mut ffi::c_void, flags: i32) -> anyhow::
 
 pub fn install_inline_hook(
     func_name: String,
-    destination: *const ffi::c_void,
+    destination: *const u8,
 ) -> anyhow::Result<InlineHook> {
     // We can create this struct that we will update as we progress through each stage
     let mut this_hook = InlineHook {
         function_name: func_name,
         intercept_address: std::ptr::null_mut(),
         installed: false,
-        destination_address: std::ptr::null_mut(),
+        destination_address: std::ptr::null(),
         active: false,
         resume_address: std::ptr::null_mut(),
         overwrite_size: 0,
@@ -102,7 +101,7 @@ pub fn install_inline_hook(
         let func_to_hook: libloading::os::unix::Symbol<unsafe extern "C" fn()> = lib
             .get(c_string_name)
             .context("failed to find symbol")?;
-        func_to_hook.as_raw_ptr()
+        func_to_hook.as_raw_ptr() as *mut u8
     };
 
     println!("Found {:} @ {func_addr:?}", this_hook.function_name);
