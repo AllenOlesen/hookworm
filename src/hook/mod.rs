@@ -28,7 +28,7 @@ impl InlineHook {
         let page_boundary = (addr & !(PAGE_LEN - 1)) as *mut ffi::c_void;
         println!("calculated page boundary is: {page_boundary:?}");
         // @todo save off and restore perms
-        set_permissions(page_boundary, PROT_READ | PROT_EXEC | PROT_WRITE)
+        unsafe { set_permissions(page_boundary, PROT_READ | PROT_EXEC | PROT_WRITE) }
             .context("failed to set RWX permissions on target page")?;
         println!("Successfully set permissions to RWX");
 
@@ -48,15 +48,18 @@ impl InlineHook {
     }
 
     pub fn disable(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.installed, "cannot disable a hook that is not installed");
+        anyhow::ensure!(self.active, "hook is already disabled");
         arch::update_inline_hook(self.intercept_address, self.resume_address)
             .context("failed to update inline hook for disable")?;
         self.active = false;
-        println!("Disabled hook on {:}", self.function_name);
         Ok(())
     }
 }
 
-pub fn set_permissions(address: *mut ffi::c_void, flags: i32) -> anyhow::Result<()> {
+/// # Safety
+/// `address` must be a valid page-aligned pointer.
+pub unsafe fn set_permissions(address: *mut ffi::c_void, flags: i32) -> anyhow::Result<()> {
     let return_value = unsafe { libc::mprotect(address, PAGE_LEN, flags) };
     if return_value != 0 {
         return Err(anyhow!(
