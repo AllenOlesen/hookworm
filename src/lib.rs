@@ -22,7 +22,7 @@ pub unsafe extern "C" fn disable_hook_from_c(
                 hook
             }
             Err(e) => {
-                println!("Failed to install hook {e:?}");
+                println!("Failed to disable hook: {e:#}");
                 std::ptr::null_mut()
             }
         }
@@ -46,7 +46,7 @@ pub extern "C" fn install_hooks_from_c() -> *const hook::InlineHook {
             Box::into_raw(object)
         }
         Err(e) => {
-            println!("Failed to install hook {e:?}");
+            println!("Failed to install hook: {e:#}");
             std::ptr::null_mut()
         }
     }

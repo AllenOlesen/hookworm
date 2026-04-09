@@ -1,14 +1,9 @@
-use crate::hook::{self, InlineHook, error::HookError};
+use crate::hook::error::HookError;
+use anyhow::Context;
 use core::ffi::{self};
-use libc::{
-    MAP_ANON, MAP_PRIVATE, MMAP_PAGE_ZERO, PROT_EXEC, PROT_READ, PROT_WRITE, memcpy, memset, mmap,
-    mprotect,
-};
+use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE, memset, mmap};
 use std::{ptr::copy_nonoverlapping, slice};
-use zydis::{
-    Decoder, DecoderMode, Instruction, MachineMode, OperandType, VisibleOperands,
-    ffi::EncoderRequest,
-};
+use zydis::{Decoder, Instruction, VisibleOperands};
 
 const JMP_STUB: [u8; 6] = [
     0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, // jmp [rip+0]
@@ -21,7 +16,7 @@ const HOOK_SAFTEY_MARGIN: usize = 0x10;
 fn get_original_instructions(
     install_address: *mut ffi::c_void,
     hook_len: usize,
-) -> Result<(Vec<Instruction<VisibleOperands>>, usize), HookError> {
+) -> anyhow::Result<(Vec<Instruction<VisibleOperands>>, usize)> {
     // x86_64 instruction size isn't fixed and we could only be partially replacing an instruction
     // We need to decode the instructions and make sure we save off the full instructions that the hook would conflict with
     let decoder = Decoder::new64();
@@ -33,29 +28,28 @@ fn get_original_instructions(
     };
     // Loop through the instructions until we have passed where the end of our hook will live
     while offset < hook_len {
-        // Pick up the instruction here, we should always have instructions availible. If we don't, something has gone wrong
-        let instr = match decoder.decode_first::<VisibleOperands>(&bytes[offset..]) {
-            Ok(instr) => {
-                instr.expect("No instruction found! Safety margin too low or function to small?")
-            }
-            Err(e) => {
-                panic!("Failed to decode at offset {offset:} for {install_address:#?} with {e:?}")
-            }
-        };
+        let instr = decoder
+            .decode_first::<VisibleOperands>(&bytes[offset..])
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to decode at offset {offset} for {install_address:#?}: {e:?}"
+                )
+            })?
+            .context("no instruction found: safety margin too low or function too small")?;
         println!("Instruction found: {instr:}");
         offset += instr.length as usize;
         saved_instructions.push(instr);
     }
 
     println!("Offset to jump back to: {offset:}");
-    return Ok((saved_instructions, offset));
+    Ok((saved_instructions, offset))
 }
 
 pub fn generate_resume_stub(
     install_address: *mut ffi::c_void,
     instructions: Vec<Instruction<VisibleOperands>>,
     offset: usize,
-) -> Result<(*mut ffi::c_void, usize), HookError> {
+) -> anyhow::Result<(*mut ffi::c_void, usize)> {
     let need_to_encode: bool = false;
     // Generate a byte array of each fixed up instruction from the passed in vector
     for instr in instructions {
@@ -96,8 +90,7 @@ pub fn generate_resume_stub(
         )
     };
     if mmapped_ptr == libc::MAP_FAILED {
-        println!("failed call to mmap");
-        return Err(HookError::ResumeAllocationFailed);
+        return Err(HookError::ResumeAllocationFailed.into());
     };
 
     // Copy over the bytes from our src to the mmapped location
@@ -107,7 +100,7 @@ pub fn generate_resume_stub(
         copy_nonoverlapping(src.as_ptr(), mmapped_ptr as *mut u8, src.len())
     };
 
-    return Ok((mmapped_ptr, offset));
+    Ok((mmapped_ptr, offset))
 }
 
 fn generate_abs_jmp(destination_address: usize) -> Vec<u8> {
@@ -117,25 +110,24 @@ fn generate_abs_jmp(destination_address: usize) -> Vec<u8> {
     // Put the pointer value itself into the stub
     generated_asm.extend_from_slice(&(destination_address).to_le_bytes());
 
-    return generated_asm; // @todo le/be
+    generated_asm
 }
 
 pub fn install_inline_hook(
     install_address: *mut ffi::c_void,
     destination_address: *const ffi::c_void,
-) -> Result<(*mut ffi::c_void, usize), HookError> {
+) -> anyhow::Result<(*mut ffi::c_void, usize)> {
     let generated_asm = generate_abs_jmp(destination_address as usize);
 
     // Get all of the original instruction's we need to move to make room for our hook
     let (orig_instructions, offset) =
-        match get_original_instructions(install_address.clone(), generated_asm.len()) {
-            Ok(result_tuple) => result_tuple,
-            Err(e) => return Err(e),
-        };
+        get_original_instructions(install_address, generated_asm.len())
+            .context("failed to get original instructions")?;
 
     // Place the original instructions in a new memory segment and fix them up if they're RIP relative
-    let (resume_address, size) = generate_resume_stub(install_address, orig_instructions, offset)
-        .expect("Failed to create resume stub");
+    let (resume_address, size) =
+        generate_resume_stub(install_address, orig_instructions, offset)
+            .context("failed to create resume stub")?;
     println!("Resume placed @ {resume_address:#?} with size {size:#}");
 
     let install_address = install_address as *mut u8;
@@ -145,21 +137,20 @@ pub fn install_inline_hook(
     unsafe {
         copy_nonoverlapping(generated_asm.as_ptr(), install_address, generated_asm.len());
     }
-    return Ok((resume_address, size));
+    Ok((resume_address, size))
 }
 
 pub fn update_inline_hook(
     install_address: *mut ffi::c_void,
     destination_address: *const ffi::c_void,
-) -> Result<usize, HookError> {
+) -> anyhow::Result<()> {
     // Skip past the JMP stub and just update the address after it
     let offset = JMP_STUB.len();
-    let offset = (install_address as usize) + offset;
+    let write_addr = (install_address as usize + offset) as *mut u8;
 
-    let mut addr = Vec::new();
-    addr.extend_from_slice(&(destination_address as usize).to_le_bytes());
+    let addr_bytes = (destination_address as usize).to_le_bytes();
     unsafe {
-        copy_nonoverlapping(addr.as_ptr(), offset as *mut u8, addr.len());
+        copy_nonoverlapping(addr_bytes.as_ptr(), write_addr, addr_bytes.len());
     }
-    return Ok(5);
+    Ok(())
 }
