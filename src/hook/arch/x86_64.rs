@@ -1,4 +1,4 @@
-use crate::hook::{self, error::HookError};
+use crate::hook::{self, InlineHook, error::HookError};
 use core::ffi::{self};
 use libc::{
     MAP_ANON, MAP_PRIVATE, MMAP_PAGE_ZERO, PROT_EXEC, PROT_READ, PROT_WRITE, memcpy, memset, mmap,
