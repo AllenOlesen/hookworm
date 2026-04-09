@@ -24,6 +24,8 @@ pub unsafe fn set_permissions_rwx(address: *mut u8) -> anyhow::Result<()> {
 
 /// Allocate a region of executable memory and copy `data` into it.
 /// Returns a pointer to the allocated region.
+/// @todo downgrade permissions to R|X after the copy completes
+/// @todo add a corresponding free_executable(ptr, len) wrapping munmap for use in Drop
 pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
     let mmapped_ptr = unsafe {
         libc::mmap(

@@ -4,7 +4,7 @@ use std::{ptr::copy_nonoverlapping, slice};
 use zydis::{Decoder, Instruction, VisibleOperands};
 
 pub struct HookInstallResult {
-    pub resume_address: *const u8,
+    pub trampoline_address: *const u8,
     pub overwrite_size: usize,
 }
 
@@ -17,7 +17,7 @@ const JMP_STUB: [u8; 6] = [
 const HOOK_SAFETY_MARGIN: usize = 0x10;
 
 fn get_original_instructions(
-    install_address: *const u8,
+    target_address: *const u8,
     hook_len: usize,
 ) -> anyhow::Result<(Vec<Instruction<VisibleOperands>>, usize)> {
     // x86_64 instruction size isn't fixed and we could only be partially replacing an instruction
@@ -27,7 +27,7 @@ fn get_original_instructions(
     let mut offset: usize = 0;
     let bytes = unsafe {
         // Get the bytes that we will replace plus some margin
-        std::slice::from_raw_parts(install_address, hook_len + HOOK_SAFETY_MARGIN)
+        std::slice::from_raw_parts(target_address, hook_len + HOOK_SAFETY_MARGIN)
     };
     // Loop through the instructions until we have passed where the end of our hook will live
     while offset < hook_len {
@@ -35,7 +35,7 @@ fn get_original_instructions(
             .decode_first::<VisibleOperands>(&bytes[offset..])
             .map_err(|e| {
                 anyhow::anyhow!(
-                    "failed to decode at offset {offset} for {install_address:#?}: {e:?}"
+                    "failed to decode at offset {offset} for {target_address:#?}: {e:?}"
                 )
             })?
             .context("no instruction found: safety margin too low or function too small")?;
@@ -48,8 +48,8 @@ fn get_original_instructions(
     Ok((saved_instructions, offset))
 }
 
-fn generate_resume_stub(
-    install_address: *const u8,
+fn generate_trampoline(
+    target_address: *const u8,
     instructions: Vec<Instruction<VisibleOperands>>,
     offset: usize,
 ) -> anyhow::Result<(*const u8, usize)> {
@@ -64,17 +64,17 @@ fn generate_resume_stub(
     }
 
     // Create a u8 vector from the original bytes that we can append the jmp back to
-    let src = unsafe { slice::from_raw_parts(install_address, offset) };
+    let src = unsafe { slice::from_raw_parts(target_address, offset) };
     let mut src = src.to_vec();
 
     // Append the jump back to the original function (past the hook)
-    src.append(&mut generate_abs_jmp((install_address as usize) + offset));
+    src.append(&mut generate_abs_jmp((target_address as usize) + offset));
 
-    // Allocate executable memory for the resume stub and copy the bytes into it
-    let resume_ptr = os::alloc_executable(&src)
-        .context("failed to allocate executable memory for resume stub")?;
+    // Allocate executable memory for the trampoline and copy the bytes into it
+    let trampoline_ptr = os::alloc_executable(&src)
+        .context("failed to allocate executable memory for trampoline")?;
 
-    Ok((resume_ptr, offset))
+    Ok((trampoline_ptr, offset))
 }
 
 fn generate_abs_jmp(destination_address: usize) -> Vec<u8> {
@@ -88,41 +88,41 @@ fn generate_abs_jmp(destination_address: usize) -> Vec<u8> {
 }
 
 pub fn install_inline_hook(
-    install_address: *mut u8,
-    destination_address: *const u8,
+    target_address: *mut u8,
+    detour_address: *const u8,
 ) -> anyhow::Result<HookInstallResult> {
-    let generated_asm = generate_abs_jmp(destination_address as usize);
+    let generated_asm = generate_abs_jmp(detour_address as usize);
 
-    // Get all of the original instruction's we need to move to make room for our hook
+    // Get all of the original instructions we need to move to make room for our hook
     let (orig_instructions, offset) =
-        get_original_instructions(install_address, generated_asm.len())
+        get_original_instructions(target_address, generated_asm.len())
             .context("failed to get original instructions")?;
 
     // Place the original instructions in a new memory segment and fix them up if they're RIP relative
-    let (resume_address, overwrite_size) =
-        generate_resume_stub(install_address, orig_instructions, offset)
-            .context("failed to create resume stub")?;
-    println!("Resume placed @ {resume_address:#?} with size {overwrite_size:#}");
+    let (trampoline_address, overwrite_size) =
+        generate_trampoline(target_address, orig_instructions, offset)
+            .context("failed to create trampoline")?;
+    println!("Trampoline placed @ {trampoline_address:#?} with size {overwrite_size:#}");
 
-    println!("About to write to {install_address:?}");
+    println!("About to write to {target_address:?}");
 
     // Write the stub
     unsafe {
-        copy_nonoverlapping(generated_asm.as_ptr(), install_address, generated_asm.len());
+        copy_nonoverlapping(generated_asm.as_ptr(), target_address, generated_asm.len());
     }
     Ok(HookInstallResult {
-        resume_address,
+        trampoline_address,
         overwrite_size,
     })
 }
 
 // @todo add safety checks — verify the hook is actually installed before writing, to avoid silent memory corruption
 pub fn update_inline_hook(
-    install_address: *mut u8,
+    target_address: *mut u8,
     new_target: *const u8,
 ) -> anyhow::Result<()> {
     // Skip past the JMP stub and just update the address after it
-    let write_addr = (install_address as usize + JMP_STUB.len()) as *mut u8;
+    let write_addr = (target_address as usize + JMP_STUB.len()) as *mut u8;
 
     let addr_bytes = (new_target as usize).to_le_bytes();
     unsafe {
