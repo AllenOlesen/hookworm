@@ -1,9 +1,7 @@
 // @todo replace all println! usage with the log crate — a library should not write to stdout
 mod arch;
-use anyhow::{Context, anyhow};
-use errno::errno;
-use libc::{PROT_EXEC, PROT_READ, PROT_WRITE};
-const PAGE_LEN: usize = 4096;
+mod os;
+use anyhow::Context;
 
 pub struct InlineHook {
     pub function_name: String,
@@ -22,12 +20,11 @@ impl InlineHook {
         destination_address: *const u8,
     ) -> anyhow::Result<()> {
         // Find the page boundary because mprotect needs a page aligned address
-        // @todo handle hooks that span two pages — if install_address + hook_size crosses a page boundary, mprotect both pages
-        let addr = install_address as usize;
-        let page_boundary = (addr & !(PAGE_LEN - 1)) as *mut u8;
+        // @todo handle hooks that span two pages — if install_address + hook_size crosses a page boundary, protect both pages
+        let page_boundary = os::page_boundary(install_address);
         println!("calculated page boundary is: {page_boundary:?}");
         // @todo save off original permissions and restore to R|X after the hook write completes
-        unsafe { set_permissions(page_boundary, PROT_READ | PROT_EXEC | PROT_WRITE) }
+        unsafe { os::set_permissions_rwx(page_boundary) }
             .context("failed to set RWX permissions on target page")?;
         println!("Successfully set permissions to RWX");
 
@@ -56,18 +53,6 @@ impl InlineHook {
     }
 }
 
-/// # Safety
-/// `address` must be a valid page-aligned pointer.
-pub unsafe fn set_permissions(address: *mut u8, flags: i32) -> anyhow::Result<()> {
-    let return_value = unsafe { libc::mprotect(address.cast(), PAGE_LEN, flags) };
-    if return_value != 0 {
-        return Err(anyhow!(
-            "mprotect failed with return {return_value}: errno {}",
-            errno().0
-        ));
-    }
-    Ok(())
-}
 
 pub fn install_inline_hook(
     func_name: String,

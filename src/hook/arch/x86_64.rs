@@ -1,6 +1,5 @@
+use crate::hook::os;
 use anyhow::Context;
-use errno::errno;
-use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE, mmap};
 use std::{ptr::copy_nonoverlapping, slice};
 use zydis::{Decoder, Instruction, VisibleOperands};
 
@@ -66,27 +65,11 @@ pub fn generate_resume_stub(
     // Append the jump back to the original function (past the hook)
     src.append(&mut generate_abs_jmp((install_address as usize) + offset));
 
-    // Allocate executable memory for the resume stub
-    let mmapped_ptr = unsafe {
-        mmap(
-            std::ptr::null_mut(),
-            src.len(),
-            PROT_READ | PROT_WRITE | PROT_EXEC,
-            MAP_PRIVATE | MAP_ANON,
-            -1,
-            0,
-        )
-    };
-    if mmapped_ptr == libc::MAP_FAILED {
-        return Err(anyhow::anyhow!("mmap failed for resume stub: errno {}", errno().0));
-    }
-    let mmapped_ptr = mmapped_ptr as *mut u8;
+    // Allocate executable memory for the resume stub and copy the bytes into it
+    let resume_ptr = os::alloc_executable(&src)
+        .context("failed to allocate executable memory for resume stub")?;
 
-    unsafe {
-        copy_nonoverlapping(src.as_ptr(), mmapped_ptr, src.len());
-    }
-
-    Ok((mmapped_ptr, offset))
+    Ok((resume_ptr, offset))
 }
 
 fn generate_abs_jmp(destination_address: usize) -> Vec<u8> {

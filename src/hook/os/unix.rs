@@ -1,0 +1,55 @@
+use anyhow::anyhow;
+use errno::errno;
+use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
+
+const PAGE_LEN: usize = 4096;
+
+/// Set memory permissions on the page containing `address`.
+///
+/// # Safety
+/// `address` must be a valid page-aligned pointer.
+pub unsafe fn set_permissions_rwx(address: *mut u8) -> anyhow::Result<()> {
+    let return_value =
+        unsafe { libc::mprotect(address.cast(), PAGE_LEN, PROT_READ | PROT_EXEC | PROT_WRITE) };
+    if return_value != 0 {
+        return Err(anyhow!(
+            "mprotect failed with return {return_value}: errno {}",
+            errno().0
+        ));
+    }
+    Ok(())
+}
+
+/// Allocate a region of executable memory and copy `data` into it.
+/// Returns a pointer to the allocated region.
+pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
+    let mmapped_ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            data.len(),
+            PROT_READ | PROT_WRITE | PROT_EXEC,
+            MAP_PRIVATE | MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if mmapped_ptr == libc::MAP_FAILED {
+        return Err(anyhow!(
+            "mmap failed for executable allocation: errno {}",
+            errno().0
+        ));
+    }
+    let mmapped_ptr = mmapped_ptr as *mut u8;
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), mmapped_ptr, data.len());
+    }
+
+    Ok(mmapped_ptr)
+}
+
+/// Calculate the page boundary for a given address.
+pub fn page_boundary(address: *mut u8) -> *mut u8 {
+    let addr = address as usize;
+    (addr & !(PAGE_LEN - 1)) as *mut u8
+}
