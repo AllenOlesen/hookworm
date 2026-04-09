@@ -2,7 +2,7 @@ use anyhow::{Context, anyhow};
 use errno::errno;
 use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
 
-fn page_size() -> usize {
+pub fn page_size() -> usize {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
@@ -48,13 +48,6 @@ pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
     }
 
     Ok(mmapped_ptr)
-}
-
-/// Calculate the page boundary for a given address.
-pub fn page_boundary(address: *mut u8) -> *mut u8 {
-    let page_len = page_size();
-    let addr = address as usize;
-    (addr & !(page_len - 1)) as *mut u8
 }
 
 /// Resolve a symbol by name in the current process.

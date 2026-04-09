@@ -4,7 +4,7 @@ use std::{ptr::copy_nonoverlapping, slice};
 use zydis::{Decoder, Instruction, VisibleOperands};
 
 pub struct HookInstallResult {
-    pub resume_address: *mut u8,
+    pub resume_address: *const u8,
     pub overwrite_size: usize,
 }
 
@@ -52,7 +52,7 @@ fn generate_resume_stub(
     install_address: *mut u8,
     instructions: Vec<Instruction<VisibleOperands>>,
     offset: usize,
-) -> anyhow::Result<(*mut u8, usize)> {
+) -> anyhow::Result<(*const u8, usize)> {
     // Verify none of the displaced instructions use RIP-relative addressing
     for instr in &instructions {
         anyhow::ensure!(
@@ -119,13 +119,12 @@ pub fn install_inline_hook(
 // @todo add safety checks — verify the hook is actually installed before writing, to avoid silent memory corruption
 pub fn update_inline_hook(
     install_address: *mut u8,
-    destination_address: *const u8,
+    new_target: *const u8,
 ) -> anyhow::Result<()> {
     // Skip past the JMP stub and just update the address after it
-    let offset = JMP_STUB.len();
-    let write_addr = (install_address as usize + offset) as *mut u8;
+    let write_addr = (install_address as usize + JMP_STUB.len()) as *mut u8;
 
-    let addr_bytes = (destination_address as usize).to_le_bytes();
+    let addr_bytes = (new_target as usize).to_le_bytes();
     unsafe {
         copy_nonoverlapping(addr_bytes.as_ptr(), write_addr, addr_bytes.len());
     }

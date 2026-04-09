@@ -5,12 +5,12 @@ use anyhow::Context;
 
 pub struct InlineHook {
     pub function_name: String,
-    pub installed: bool, // Is the original function actively patched
-    pub active: bool, // Is the patch on the original function directing to just resume the function, or into our destination
+    installed: bool, // Is the original function actively patched
+    active: bool, // Is the patch on the original function directing to just resume the function, or into our destination
     overwrite_size: usize,
     intercept_address: *mut u8, // Where we are actually placing the hook and intercepting control flow
     destination_address: *const u8, // The place the intercept will jump to when the hook is active
-    resume_address: *mut u8, // Where the replaced bytes of the function are saved + the jump to return to the original code
+    resume_address: *const u8, // Where the replaced bytes of the function are saved + the jump to return to the original code
 }
 
 impl InlineHook {
@@ -22,11 +22,19 @@ impl InlineHook {
             installed: false,
             destination_address: std::ptr::null(),
             active: false,
-            resume_address: std::ptr::null_mut(),
+            resume_address: std::ptr::null(),
             overwrite_size: 0,
         }
     }
-    
+
+    pub fn is_installed(&self) -> bool {
+        self.installed
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
     pub fn install(
         &mut self,
         install_address: *mut u8,
@@ -36,7 +44,8 @@ impl InlineHook {
 
         // Find the page boundary because mprotect needs a page aligned address
         // @todo handle hooks that span two pages — if install_address + hook_size crosses a page boundary, protect both pages
-        let page_boundary = os::page_boundary(install_address);
+        let page_len = os::page_size();
+        let page_boundary = (install_address as usize & !(page_len - 1)) as *mut u8;
         println!("calculated page boundary is: {page_boundary:?}");
         // @todo save off original permissions and restore to R|X after the hook write completes
         unsafe { os::set_permissions_rwx(page_boundary) }
