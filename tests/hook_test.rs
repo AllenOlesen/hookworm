@@ -41,10 +41,10 @@ pub extern "C" fn test_destination() -> u64 {
 fn test_install_and_call() {
     assert_eq!(test_target_install(), ORIGINAL_RESULT);
 
-    let _hook = hook::install_inline_hook(
+    let _hook = unsafe { hook::install_inline_hook(
         "test_target_install",
         test_destination as *const u8,
-    )
+    ) }
     .expect("failed to install hook");
 
     assert_eq!(
@@ -56,10 +56,10 @@ fn test_install_and_call() {
 
 #[test]
 fn test_disable_resumes_original() {
-    let mut hook = hook::install_inline_hook(
+    let mut hook = unsafe { hook::install_inline_hook(
         "test_target_disable",
         test_destination as *const u8,
-    )
+    ) }
     .expect("failed to install hook");
 
     assert_eq!(test_target_disable(), HOOKED_RESULT, "hook was not called");
@@ -75,10 +75,10 @@ fn test_disable_resumes_original() {
 
 #[test]
 fn test_disable_twice_returns_error() {
-    let mut hook = hook::install_inline_hook(
+    let mut hook = unsafe { hook::install_inline_hook(
         "test_target_disable_twice",
         test_destination as *const u8,
-    )
+    ) }
     .expect("failed to install hook");
 
     hook.disable().expect("first disable should succeed");
@@ -88,10 +88,10 @@ fn test_disable_twice_returns_error() {
 
 #[test]
 fn test_enable_after_disable() {
-    let mut hook = hook::install_inline_hook(
+    let mut hook = unsafe { hook::install_inline_hook(
         "test_target_enable",
         test_destination as *const u8,
-    )
+    ) }
     .expect("failed to install hook");
 
     // Hook is active — should detour
@@ -108,10 +108,10 @@ fn test_enable_after_disable() {
 
 #[test]
 fn test_enable_without_disable_returns_error() {
-    let mut hook = hook::install_inline_hook(
+    let mut hook = unsafe { hook::install_inline_hook(
         "test_target_enable_uninstalled",
         test_destination as *const u8,
-    )
+    ) }
     .expect("failed to install hook");
 
     // Hook starts active — enabling again should fail

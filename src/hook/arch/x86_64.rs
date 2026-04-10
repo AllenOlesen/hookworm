@@ -13,8 +13,12 @@ const JMP_STUB: [u8; 6] = [
          // PTR to function goes here
 ];
 
+// Total size of the JMP stub: 6 byte opcode + 8 byte absolute address
+pub const HOOK_SIZE: usize = JMP_STUB.len() + std::mem::size_of::<usize>();
+
 // This is how many bytes we read past the install location to ensure we read all of the last instruction
-const HOOK_SAFETY_MARGIN: usize = 0x10;
+pub const HOOK_SAFETY_MARGIN: usize = 0x10;
+
 
 fn get_original_instructions(
     target_address: *const u8,
@@ -68,7 +72,7 @@ fn generate_trampoline(
     let mut src = src.to_vec();
 
     // Append the jump back to the original function (past the hook)
-    src.append(&mut generate_abs_jmp((target_address as usize) + offset));
+    src.append(&mut generate_abs_jmp((target_address as usize + offset) as *const u8));
 
     // Allocate executable memory for the trampoline and copy the bytes into it
     let trampoline_ptr = os::alloc_executable(&src)
@@ -77,12 +81,12 @@ fn generate_trampoline(
     Ok((trampoline_ptr, offset))
 }
 
-fn generate_abs_jmp(destination_address: usize) -> Vec<u8> {
+pub fn generate_abs_jmp(destination_address: *const u8) -> Vec<u8> {
     // Generate the trampoline asm with the target address
     let mut generated_asm = Vec::from(JMP_STUB);
 
     // Put the pointer value itself into the stub
-    generated_asm.extend_from_slice(&(destination_address).to_le_bytes());
+    generated_asm.extend_from_slice(&(destination_address as usize).to_le_bytes());
 
     generated_asm
 }
@@ -91,7 +95,7 @@ pub fn install_inline_hook(
     target_address: *mut u8,
     detour_address: *const u8,
 ) -> anyhow::Result<HookInstallResult> {
-    let generated_asm = generate_abs_jmp(detour_address as usize);
+    let generated_asm = generate_abs_jmp(detour_address);
 
     // Get all of the original instructions we need to move to make room for our hook
     let (orig_instructions, offset) =
@@ -102,8 +106,8 @@ pub fn install_inline_hook(
     let (trampoline_address, overwrite_size) =
         generate_trampoline(target_address, orig_instructions, offset)
             .context("failed to create trampoline")?;
+    
     println!("Trampoline placed @ {trampoline_address:#?} with size {overwrite_size:#}");
-
     println!("About to write to {target_address:?}");
 
     // Write the stub
@@ -116,17 +120,3 @@ pub fn install_inline_hook(
     })
 }
 
-// @todo add safety checks — verify the hook is actually installed before writing, to avoid silent memory corruption
-pub fn update_inline_hook(
-    target_address: *mut u8,
-    new_target: *const u8,
-) -> anyhow::Result<()> {
-    // Skip past the JMP stub and just update the address after it
-    let write_addr = (target_address as usize + JMP_STUB.len()) as *mut u8;
-
-    let addr_bytes = (new_target as usize).to_le_bytes();
-    unsafe {
-        copy_nonoverlapping(addr_bytes.as_ptr(), write_addr, addr_bytes.len());
-    }
-    Ok(())
-}

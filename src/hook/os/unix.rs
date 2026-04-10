@@ -6,19 +6,111 @@ pub fn page_size() -> usize {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
-/// Set memory permissions on the page containing `address`.
+
+/// Query the current memory protection flags for the page containing `address`
+/// by parsing /proc/self/maps.
+fn get_page_permissions(address: *const u8) -> anyhow::Result<i32> {
+    let addr = address as usize;
+    let maps = std::fs::read_to_string("/proc/self/maps")
+        .context("failed to read /proc/self/maps")?;
+
+    for line in maps.lines() {
+        // Each line starts with: start-end perms ...
+        let mut parts = line.split_whitespace();
+        let range = parts.next().context("malformed /proc/self/maps line")?;
+        let perms = parts.next().context("malformed /proc/self/maps line")?;
+
+        let mut range_parts = range.split('-');
+        let start = usize::from_str_radix(
+            range_parts.next().context("malformed address range")?,
+            16,
+        ).context("failed to parse start address")?;
+        let end = usize::from_str_radix(
+            range_parts.next().context("malformed address range")?,
+            16,
+        ).context("failed to parse end address")?;
+
+        if addr >= start && addr < end {
+            let mut flags = 0;
+            let perms_bytes = perms.as_bytes();
+            if perms_bytes.first() == Some(&b'r') { flags |= PROT_READ; }
+            if perms_bytes.get(1) == Some(&b'w') { flags |= PROT_WRITE; }
+            if perms_bytes.get(2) == Some(&b'x') { flags |= PROT_EXEC; }
+            return Ok(flags);
+        }
+    }
+
+    Err(anyhow!("address {addr:#x} not found in /proc/self/maps"))
+}
+
+/// Make the page(s) covering `address` through `address + len` writable.
+/// Returns the original protection flags so the caller can restore them.
 ///
 /// # Safety
-/// `address` must be a valid page-aligned pointer.
-pub unsafe fn set_permissions_rwx(address: *mut u8) -> anyhow::Result<()> {
-    let return_value =
-        unsafe { libc::mprotect(address.cast(), page_size(), PROT_READ | PROT_EXEC | PROT_WRITE) };
-    if return_value != 0 {
-        return Err(anyhow!(
-            "mprotect failed with return {return_value}: errno {}",
-            errno().0
-        ));
+/// `address` must be a valid pointer.
+pub unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<i32> {
+    let original_flags = get_page_permissions(address as *const u8)
+        .context("failed to get current page permissions")?;
+
+    if original_flags & PROT_WRITE != 0 {
+        return Ok(original_flags);
     }
+
+    let page_len = page_size();
+    let start = address as usize;
+    let end = start + len;
+
+    let first_page = (start & !(page_len - 1)) as *mut u8;
+    unsafe {
+        let ret = libc::mprotect(first_page.cast(), page_len, original_flags | PROT_WRITE);
+        if ret != 0 {
+            return Err(anyhow!("mprotect failed on first page: errno {}", errno().0));
+        }
+    }
+
+    // Handle writes that span a page boundary
+    let second_page_start = (start & !(page_len - 1)) + page_len;
+    if end > second_page_start {
+        let second_page = second_page_start as *mut u8;
+        unsafe {
+            let ret = libc::mprotect(second_page.cast(), page_len, original_flags | PROT_WRITE);
+            if ret != 0 {
+                return Err(anyhow!("mprotect failed on second page: errno {}", errno().0));
+            }
+        }
+    }
+
+    Ok(original_flags)
+}
+
+/// Restore memory protection flags on the page(s) covering `address` through `address + len`.
+///
+/// # Safety
+/// `address` must be a valid pointer.
+pub unsafe fn restore_permissions(address: *mut u8, len: usize, flags: i32) -> anyhow::Result<()> {
+    let page_len = page_size();
+    let start = address as usize;
+    let end = start + len;
+
+    let first_page = (start & !(page_len - 1)) as *mut u8;
+    unsafe {
+        let ret = libc::mprotect(first_page.cast(), page_len, flags);
+        if ret != 0 {
+            return Err(anyhow!("mprotect restore failed on first page: errno {}", errno().0));
+        }
+    }
+
+    let second_page_start = (start & !(page_len - 1)) + page_len;
+    if end > second_page_start {
+        let second_page = second_page_start as *mut u8;
+        unsafe {
+            let ret = libc::mprotect(second_page.cast(), page_len, flags);
+            if ret != 0 {
+                return Err(anyhow!("mprotect restore failed on second page: errno {}", errno().0));
+            }
+        }
+    }
+
     Ok(())
 }
 

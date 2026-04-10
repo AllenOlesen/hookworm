@@ -2,8 +2,11 @@
 mod arch;
 mod os;
 use anyhow::Context;
+use std::ptr::copy_nonoverlapping;
 
 // @todo implement Drop to munmap the resume stub and restore original bytes
+// @todo refactor arch::install_inline_hook and arch::update_inline_hook to return bytes
+//       instead of writing directly, so all writes go through write_code
 pub struct InlineHook {
     function_name: String,
     installed: bool, // Is the original function actively patched
@@ -40,26 +43,25 @@ impl InlineHook {
         self.active
     }
 
-    pub fn install(
+    fn install(
         &mut self,
         target_address: *mut u8,
         detour_address: *const u8,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!self.installed, "hook is already installed");
 
-        // Find the page boundary because mprotect needs a page aligned address
-        // @todo handle hooks that span two pages — if target_address + hook_size crosses a page boundary, protect both pages
-        let page_len = os::page_size();
-        let page_boundary = (target_address as usize & !(page_len - 1)) as *mut u8;
-        println!("calculated page boundary is: {page_boundary:?}");
-        // @todo save off original permissions and restore to R|X after the hook write completes
-        unsafe { os::set_permissions_rwx(page_boundary) }
-            .context("failed to set RWX permissions on target page")?;
-        println!("Successfully set permissions to RWX");
+        // We need to make writable enough bytes for the hook stub plus the safety margin
+        // that get_original_instructions reads past the hook to decode full instructions.
+        let writable_size = arch::HOOK_SIZE + arch::HOOK_SAFETY_MARGIN;
+        let original_flags = unsafe { os::make_writable(target_address, writable_size) }
+            .context("failed to make target writable")?;
 
         // Call the architecture specific inline hook functionality
         let result = arch::install_inline_hook(target_address, detour_address)
             .context("arch-specific hook installation failed")?;
+
+        unsafe { os::restore_permissions(target_address, writable_size, original_flags) }
+            .context("failed to restore original permissions")?;
         println!("Successfully installed hook");
 
         // Update the struct to show the installed & active status
@@ -75,7 +77,8 @@ impl InlineHook {
     pub fn enable(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(self.installed, "cannot enable a hook that is not installed");
         anyhow::ensure!(!self.active, "hook is already enabled");
-        arch::update_inline_hook(self.target_address, self.detour_address)
+        let patch = arch::generate_abs_jmp(self.detour_address);
+        write_code(self.target_address, &patch)
             .context("failed to update inline hook for enable")?;
         self.active = true;
         Ok(())
@@ -84,13 +87,41 @@ impl InlineHook {
     pub fn disable(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(self.installed, "cannot disable a hook that is not installed");
         anyhow::ensure!(self.active, "hook is already disabled");
-        arch::update_inline_hook(self.target_address, self.trampoline_address)
+        let patch = arch::generate_abs_jmp(self.trampoline_address);
+        write_code(self.target_address, &patch)
             .context("failed to update inline hook for disable")?;
         self.active = false;
         Ok(())
     }
+
+    pub fn uninstall(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.installed, "Cannot uninstall a hook that is not installed");
+
+        let original_bytes = unsafe {
+            std::slice::from_raw_parts(self.trampoline_address, self.overwrite_size)
+        };
+        write_code(self.target_address, original_bytes)
+            .context("failed to write original bytes back to target")?;
+
+        self.active = false;
+        self.installed = false;
+        Ok(())
+    }
 }
 
+
+/// Write raw bytes to code memory.
+/// Ensures the destination is writable before writing, and restores original permissions after.
+fn write_code(dest: *mut u8, src: &[u8]) -> anyhow::Result<()> {
+    let original_flags = unsafe { os::make_writable(dest, src.len()) }
+        .context("failed to make destination writable")?;
+    unsafe {
+        copy_nonoverlapping(src.as_ptr(), dest, src.len());
+    }
+    unsafe { os::restore_permissions(dest, src.len(), original_flags) }
+        .context("failed to restore original permissions")?;
+    Ok(())
+}
 
 /// Resolve a symbol name to its address in the current process.
 /// @todo support noninline function hooking
@@ -102,16 +133,28 @@ pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
 }
 
 /// Convenience function that resolves a symbol by name and installs a hook on it.
-pub fn install_inline_hook(
+///
+/// # Safety
+/// `detour` must point to a valid function with a compatible calling convention.
+/// It is never dereferenced during installation — an invalid address will only crash
+/// when the hooked function is called.
+pub unsafe fn install_inline_hook(
     func_name: &str,
     detour: *const u8,
 ) -> anyhow::Result<InlineHook> {
     let target = resolve_symbol(func_name)?;
-    install_inline_hook_at(func_name, target, detour)
+    unsafe { install_inline_hook_at(func_name, target, detour) }
 }
 
 /// Install a hook directly at a known address, without symbol resolution.
-pub fn install_inline_hook_at(
+///
+/// # Safety
+/// `target` must point to a valid function entry point with enough bytes to fit the
+/// hook stub plus the instruction decoding safety margin.
+/// `detour` must point to a valid function with a compatible calling convention.
+/// It is never dereferenced during installation — an invalid address will only crash
+/// when the hooked function is called.
+pub unsafe fn install_inline_hook_at(
     name: &str,
     target: *mut u8,
     detour: *const u8,
