@@ -25,6 +25,8 @@ macro_rules! define_target {
 define_target!(test_target_install);
 define_target!(test_target_disable);
 define_target!(test_target_disable_twice);
+define_target!(test_target_enable);
+define_target!(test_target_enable_uninstalled);
 
 const ORIGINAL_RESULT: u64 = 36; // 1+2+3+4+5+6+7+8
 const HOOKED_RESULT: u64 = 0xDEAD;
@@ -82,4 +84,37 @@ fn test_disable_twice_returns_error() {
     hook.disable().expect("first disable should succeed");
     let result = hook.disable();
     assert!(result.is_err(), "second disable should return an error");
+}
+
+#[test]
+fn test_enable_after_disable() {
+    let mut hook = hook::install_inline_hook(
+        "test_target_enable",
+        test_destination as *const u8,
+    )
+    .expect("failed to install hook");
+
+    // Hook is active — should detour
+    assert_eq!(test_target_enable(), HOOKED_RESULT, "hook was not called");
+
+    // Disable — should run original
+    hook.disable().expect("failed to disable hook");
+    assert_eq!(test_target_enable(), ORIGINAL_RESULT, "original was not called after disable");
+
+    // Re-enable — should detour again
+    hook.enable().expect("failed to enable hook");
+    assert_eq!(test_target_enable(), HOOKED_RESULT, "hook was not called after re-enable");
+}
+
+#[test]
+fn test_enable_without_disable_returns_error() {
+    let mut hook = hook::install_inline_hook(
+        "test_target_enable_uninstalled",
+        test_destination as *const u8,
+    )
+    .expect("failed to install hook");
+
+    // Hook starts active — enabling again should fail
+    let result = hook.enable();
+    assert!(result.is_err(), "enable on already-active hook should return an error");
 }
