@@ -4,7 +4,6 @@ mod os;
 use anyhow::Context;
 
 // @todo implement Drop to munmap the resume stub and restore original bytes
-// @todo implement enable() to re-activate a disabled hook
 pub struct InlineHook {
     function_name: String,
     installed: bool, // Is the original function actively patched
@@ -70,6 +69,15 @@ impl InlineHook {
         self.detour_address = detour_address;
         self.trampoline_address = result.trampoline_address;
         self.overwrite_size = result.overwrite_size;
+        Ok(())
+    }
+
+    pub fn enable(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.installed, "cannot enable a hook that is not installed");
+        anyhow::ensure!(!self.active, "hook is already enabled");
+        arch::update_inline_hook(self.target_address, self.detour_address)
+            .context("failed to update inline hook for enable")?;
+        self.active = true;
         Ok(())
     }
 
