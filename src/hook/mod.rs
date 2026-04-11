@@ -4,7 +4,6 @@ mod os;
 use anyhow::Context;
 use std::ptr::copy_nonoverlapping;
 
-// @todo implement Drop to munmap the trampoline and restore original bytes
 pub struct InlineHook {
     function_name: String,
     installed: bool, // Is the original function actively patched
@@ -13,6 +12,7 @@ pub struct InlineHook {
     target_address: *mut u8, // Where we are actually placing the hook and intercepting control flow
     detour_address: *const u8, // The place the hook will jump to when active
     trampoline_address: *const u8, // Where the replaced bytes of the function are saved + the jump to return to the original code
+    trampoline_size: usize,        // Total allocated size of the trampoline (for munmap)
 }
 
 impl InlineHook {
@@ -24,6 +24,7 @@ impl InlineHook {
             detour_address: std::ptr::null(),
             active: false,
             trampoline_address: std::ptr::null(),
+            trampoline_size: 0,
             overwrite_size: 0,
         }
     }
@@ -70,6 +71,7 @@ impl InlineHook {
         self.target_address = target_address;
         self.detour_address = detour_address;
         self.trampoline_address = result.trampoline_address;
+        self.trampoline_size = result.trampoline_size;
         self.overwrite_size = result.overwrite_size;
         Ok(())
     }
@@ -108,9 +110,31 @@ impl InlineHook {
         write_code(self.target_address, original_bytes)
             .context("failed to write original bytes back to target")?;
 
+        unsafe { os::free_executable(self.trampoline_address as *mut u8, self.trampoline_size) }
+            .context("failed to free trampoline memory")?;
+
+        self.trampoline_address = std::ptr::null();
+        self.trampoline_size = 0;
         self.active = false;
         self.installed = false;
         Ok(())
+    }
+}
+
+impl Drop for InlineHook {
+    fn drop(&mut self) {
+        if !self.trampoline_address.is_null() && self.trampoline_size > 0 {
+            unsafe {
+                if let Err(e) =
+                    os::free_executable(self.trampoline_address as *mut u8, self.trampoline_size)
+                {
+                    eprintln!(
+                        "failed to free trampoline for '{}': {:?}",
+                        self.function_name, e
+                    );
+                }
+            }
+        }
     }
 }
 

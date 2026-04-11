@@ -6,6 +6,7 @@ use zydis::{Decoder, Instruction, VisibleOperands};
 pub struct HookPrepareResult {
     pub trampoline_address: *const u8,
     pub overwrite_size: usize,
+    pub trampoline_size: usize,
     pub hook_bytes: Vec<u8>,
 }
 
@@ -56,7 +57,7 @@ fn generate_trampoline(
     target_address: *const u8,
     instructions: Vec<Instruction<VisibleOperands>>,
     offset: usize,
-) -> anyhow::Result<(*const u8, usize)> {
+) -> anyhow::Result<(*const u8, usize, usize)> {
     // Verify none of the displaced instructions use RIP-relative addressing
     for instr in &instructions {
         anyhow::ensure!(
@@ -77,10 +78,11 @@ fn generate_trampoline(
     ));
 
     // Allocate executable memory for the trampoline and copy the bytes into it
+    let trampoline_size = src.len();
     let trampoline_ptr = os::alloc_executable(&src)
         .context("failed to allocate executable memory for trampoline")?;
 
-    Ok((trampoline_ptr, offset))
+    Ok((trampoline_ptr, offset, trampoline_size))
 }
 
 pub fn generate_abs_jmp(destination_address: *const u8) -> Vec<u8> {
@@ -106,7 +108,7 @@ pub fn prepare_inline_hook(
         .context("failed to get original instructions")?;
 
     // Place the original instructions in a new memory segment and fix them up if they're RIP relative
-    let (trampoline_address, overwrite_size) =
+    let (trampoline_address, overwrite_size, trampoline_size) =
         generate_trampoline(target_address, orig_instructions, offset)
             .context("failed to create trampoline")?;
 
@@ -115,6 +117,7 @@ pub fn prepare_inline_hook(
     Ok(HookPrepareResult {
         trampoline_address,
         overwrite_size,
+        trampoline_size,
         hook_bytes,
     })
 }
