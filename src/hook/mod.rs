@@ -4,9 +4,7 @@ mod os;
 use anyhow::Context;
 use std::ptr::copy_nonoverlapping;
 
-// @todo implement Drop to munmap the resume stub and restore original bytes
-// @todo refactor arch::install_inline_hook and arch::update_inline_hook to return bytes
-//       instead of writing directly, so all writes go through write_code
+// @todo implement Drop to munmap the trampoline and restore original bytes
 pub struct InlineHook {
     function_name: String,
     installed: bool, // Is the original function actively patched
@@ -18,7 +16,6 @@ pub struct InlineHook {
 }
 
 impl InlineHook {
-
     fn new(name: String) -> Self {
         InlineHook {
             function_name: name,
@@ -50,18 +47,21 @@ impl InlineHook {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!self.installed, "hook is already installed");
 
-        // We need to make writable enough bytes for the hook stub plus the safety margin
-        // that get_original_instructions reads past the hook to decode full instructions.
+        // Prepare the hook: decode instructions, build trampoline, generate JMP bytes.
+        // make_writable needs to cover the safety margin that instruction decoding reads past the hook.
         let writable_size = arch::HOOK_SIZE + arch::HOOK_SAFETY_MARGIN;
         let original_flags = unsafe { os::make_writable(target_address, writable_size) }
             .context("failed to make target writable")?;
 
-        // Call the architecture specific inline hook functionality
-        let result = arch::install_inline_hook(target_address, detour_address)
-            .context("arch-specific hook installation failed")?;
+        let result = arch::prepare_inline_hook(target_address, detour_address)
+            .context("arch-specific hook preparation failed")?;
 
         unsafe { os::restore_permissions(target_address, writable_size, original_flags) }
             .context("failed to restore original permissions")?;
+
+        // Write the JMP stub to the target
+        write_code(target_address, &result.hook_bytes)
+            .context("failed to write hook bytes to target")?;
         println!("Successfully installed hook");
 
         // Update the struct to show the installed & active status
@@ -85,7 +85,10 @@ impl InlineHook {
     }
 
     pub fn disable(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.installed, "cannot disable a hook that is not installed");
+        anyhow::ensure!(
+            self.installed,
+            "cannot disable a hook that is not installed"
+        );
         anyhow::ensure!(self.active, "hook is already disabled");
         let patch = arch::generate_abs_jmp(self.trampoline_address);
         write_code(self.target_address, &patch)
@@ -95,11 +98,13 @@ impl InlineHook {
     }
 
     pub fn uninstall(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.installed, "Cannot uninstall a hook that is not installed");
+        anyhow::ensure!(
+            self.installed,
+            "Cannot uninstall a hook that is not installed"
+        );
 
-        let original_bytes = unsafe {
-            std::slice::from_raw_parts(self.trampoline_address, self.overwrite_size)
-        };
+        let original_bytes =
+            unsafe { std::slice::from_raw_parts(self.trampoline_address, self.overwrite_size) };
         write_code(self.target_address, original_bytes)
             .context("failed to write original bytes back to target")?;
 
@@ -108,7 +113,6 @@ impl InlineHook {
         Ok(())
     }
 }
-
 
 /// Write raw bytes to code memory.
 /// Ensures the destination is writable before writing, and restores original permissions after.
@@ -126,8 +130,8 @@ fn write_code(dest: *mut u8, src: &[u8]) -> anyhow::Result<()> {
 /// Resolve a symbol name to its address in the current process.
 /// @todo support noninline function hooking
 pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
-    let func_addr = os::resolve_symbol(func_name)
-        .context(format!("failed to resolve symbol '{func_name}'"))?;
+    let func_addr =
+        os::resolve_symbol(func_name).context(format!("failed to resolve symbol '{func_name}'"))?;
     println!("Resolved {func_name:} @ {func_addr:?}");
     Ok(func_addr)
 }

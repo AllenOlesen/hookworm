@@ -1,11 +1,12 @@
 use crate::hook::os;
 use anyhow::Context;
-use std::{ptr::copy_nonoverlapping, slice};
+use std::slice;
 use zydis::{Decoder, Instruction, VisibleOperands};
 
-pub struct HookInstallResult {
+pub struct HookPrepareResult {
     pub trampoline_address: *const u8,
     pub overwrite_size: usize,
+    pub hook_bytes: Vec<u8>,
 }
 
 const JMP_STUB: [u8; 6] = [
@@ -91,32 +92,30 @@ pub fn generate_abs_jmp(destination_address: *const u8) -> Vec<u8> {
     generated_asm
 }
 
-pub fn install_inline_hook(
-    target_address: *mut u8,
+/// Prepare an inline hook: decode the target's instructions, build a trampoline,
+/// and generate the JMP stub bytes. Does not write anything to the target.
+pub fn prepare_inline_hook(
+    target_address: *const u8,
     detour_address: *const u8,
-) -> anyhow::Result<HookInstallResult> {
-    let generated_asm = generate_abs_jmp(detour_address);
+) -> anyhow::Result<HookPrepareResult> {
+    let hook_bytes = generate_abs_jmp(detour_address);
 
     // Get all of the original instructions we need to move to make room for our hook
     let (orig_instructions, offset) =
-        get_original_instructions(target_address, generated_asm.len())
+        get_original_instructions(target_address, hook_bytes.len())
             .context("failed to get original instructions")?;
 
     // Place the original instructions in a new memory segment and fix them up if they're RIP relative
     let (trampoline_address, overwrite_size) =
         generate_trampoline(target_address, orig_instructions, offset)
             .context("failed to create trampoline")?;
-    
-    println!("Trampoline placed @ {trampoline_address:#?} with size {overwrite_size:#}");
-    println!("About to write to {target_address:?}");
 
-    // Write the stub
-    unsafe {
-        copy_nonoverlapping(generated_asm.as_ptr(), target_address, generated_asm.len());
-    }
-    Ok(HookInstallResult {
+    println!("Trampoline placed @ {trampoline_address:#?} with size {overwrite_size:#}");
+
+    Ok(HookPrepareResult {
         trampoline_address,
         overwrite_size,
+        hook_bytes,
     })
 }
 
