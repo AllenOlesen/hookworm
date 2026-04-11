@@ -13,6 +13,10 @@ pub fn page_size() -> usize {
 /// the OS (which was previously Linux-only via /proc/self/maps and buggy across
 /// page boundaries).
 ///
+/// @todo query actual page permissions portably (e.g. mach_vm_region on macOS) to
+///       handle edge cases like JIT code mapped R|W|X that would be downgraded to
+///       R|X on restore
+///
 /// # Safety
 /// `address` must be a valid pointer into executable code memory.
 pub unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<i32> {
