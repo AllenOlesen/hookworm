@@ -6,13 +6,12 @@ pub fn page_size() -> usize {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
-
 /// Query the current memory protection flags for the page containing `address`
 /// by parsing /proc/self/maps.
 fn get_page_permissions(address: *const u8) -> anyhow::Result<i32> {
     let addr = address as usize;
-    let maps = std::fs::read_to_string("/proc/self/maps")
-        .context("failed to read /proc/self/maps")?;
+    let maps =
+        std::fs::read_to_string("/proc/self/maps").context("failed to read /proc/self/maps")?;
 
     for line in maps.lines() {
         // Each line starts with: start-end perms ...
@@ -21,21 +20,24 @@ fn get_page_permissions(address: *const u8) -> anyhow::Result<i32> {
         let perms = parts.next().context("malformed /proc/self/maps line")?;
 
         let mut range_parts = range.split('-');
-        let start = usize::from_str_radix(
-            range_parts.next().context("malformed address range")?,
-            16,
-        ).context("failed to parse start address")?;
-        let end = usize::from_str_radix(
-            range_parts.next().context("malformed address range")?,
-            16,
-        ).context("failed to parse end address")?;
+        let start =
+            usize::from_str_radix(range_parts.next().context("malformed address range")?, 16)
+                .context("failed to parse start address")?;
+        let end = usize::from_str_radix(range_parts.next().context("malformed address range")?, 16)
+            .context("failed to parse end address")?;
 
         if addr >= start && addr < end {
             let mut flags = 0;
             let perms_bytes = perms.as_bytes();
-            if perms_bytes.first() == Some(&b'r') { flags |= PROT_READ; }
-            if perms_bytes.get(1) == Some(&b'w') { flags |= PROT_WRITE; }
-            if perms_bytes.get(2) == Some(&b'x') { flags |= PROT_EXEC; }
+            if perms_bytes.first() == Some(&b'r') {
+                flags |= PROT_READ;
+            }
+            if perms_bytes.get(1) == Some(&b'w') {
+                flags |= PROT_WRITE;
+            }
+            if perms_bytes.get(2) == Some(&b'x') {
+                flags |= PROT_EXEC;
+            }
             return Ok(flags);
         }
     }
@@ -64,7 +66,10 @@ pub unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<i32>
     unsafe {
         let ret = libc::mprotect(first_page.cast(), page_len, original_flags | PROT_WRITE);
         if ret != 0 {
-            return Err(anyhow!("mprotect failed on first page: errno {}", errno().0));
+            return Err(anyhow!(
+                "mprotect failed on first page: errno {}",
+                errno().0
+            ));
         }
     }
 
@@ -75,7 +80,10 @@ pub unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<i32>
         unsafe {
             let ret = libc::mprotect(second_page.cast(), page_len, original_flags | PROT_WRITE);
             if ret != 0 {
-                return Err(anyhow!("mprotect failed on second page: errno {}", errno().0));
+                return Err(anyhow!(
+                    "mprotect failed on second page: errno {}",
+                    errno().0
+                ));
             }
         }
     }
@@ -96,7 +104,10 @@ pub unsafe fn restore_permissions(address: *mut u8, len: usize, flags: i32) -> a
     unsafe {
         let ret = libc::mprotect(first_page.cast(), page_len, flags);
         if ret != 0 {
-            return Err(anyhow!("mprotect restore failed on first page: errno {}", errno().0));
+            return Err(anyhow!(
+                "mprotect restore failed on first page: errno {}",
+                errno().0
+            ));
         }
     }
 
@@ -106,7 +117,10 @@ pub unsafe fn restore_permissions(address: *mut u8, len: usize, flags: i32) -> a
         unsafe {
             let ret = libc::mprotect(second_page.cast(), page_len, flags);
             if ret != 0 {
-                return Err(anyhow!("mprotect restore failed on second page: errno {}", errno().0));
+                return Err(anyhow!(
+                    "mprotect restore failed on second page: errno {}",
+                    errno().0
+                ));
             }
         }
     }
@@ -149,15 +163,14 @@ pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
     let lib = libloading::os::unix::Library::this();
 
     // Convert into a null terminated C compatible representation
-    let c_string_name = std::ffi::CString::new(func_name)
-        .context("failed to create CString from function name")?;
+    let c_string_name =
+        std::ffi::CString::new(func_name).context("failed to create CString from function name")?;
     let c_string_name = c_string_name.as_bytes_with_nul();
 
     let func_addr = unsafe {
         // Note that the signature doesn't actually matter since we will never be calling this function in reality, it's just immediately converted into a raw ptr
-        let func_to_hook: libloading::os::unix::Symbol<unsafe extern "C" fn()> = lib
-            .get(c_string_name)
-            .context("failed to find symbol")?;
+        let func_to_hook: libloading::os::unix::Symbol<unsafe extern "C" fn()> =
+            lib.get(c_string_name).context("failed to find symbol")?;
         func_to_hook.as_raw_ptr() as *mut u8
     };
 

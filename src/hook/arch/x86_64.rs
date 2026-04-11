@@ -20,7 +20,6 @@ pub const HOOK_SIZE: usize = JMP_STUB.len() + std::mem::size_of::<usize>();
 // This is how many bytes we read past the install location to ensure we read all of the last instruction
 pub const HOOK_SAFETY_MARGIN: usize = 0x10;
 
-
 fn get_original_instructions(
     target_address: *const u8,
     hook_len: usize,
@@ -73,7 +72,9 @@ fn generate_trampoline(
     let mut src = src.to_vec();
 
     // Append the jump back to the original function (past the hook)
-    src.append(&mut generate_abs_jmp((target_address as usize + offset) as *const u8));
+    src.append(&mut generate_abs_jmp(
+        (target_address as usize + offset) as *const u8,
+    ));
 
     // Allocate executable memory for the trampoline and copy the bytes into it
     let trampoline_ptr = os::alloc_executable(&src)
@@ -101,9 +102,8 @@ pub fn prepare_inline_hook(
     let hook_bytes = generate_abs_jmp(detour_address);
 
     // Get all of the original instructions we need to move to make room for our hook
-    let (orig_instructions, offset) =
-        get_original_instructions(target_address, hook_bytes.len())
-            .context("failed to get original instructions")?;
+    let (orig_instructions, offset) = get_original_instructions(target_address, hook_bytes.len())
+        .context("failed to get original instructions")?;
 
     // Place the original instructions in a new memory segment and fix them up if they're RIP relative
     let (trampoline_address, overwrite_size) =
@@ -118,4 +118,3 @@ pub fn prepare_inline_hook(
         hook_bytes,
     })
 }
-
