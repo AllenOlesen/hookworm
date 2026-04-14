@@ -74,6 +74,41 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> anyhow::Result<()
     Ok(())
 }
 
+/// Handle to a single installed inline hook.
+///
+/// # Threading
+///
+/// `InlineHook` is **`!Send` and `!Sync`** (enforced by the raw pointers it holds).
+/// This is intentional — hooking is fundamentally thread-hostile:
+///
+/// - **Non-atomic patches.** `enable` / `disable` / `uninstall` rewrite the target's
+///   prologue via a ~14-byte `copy_nonoverlapping`. Another thread executing the
+///   hooked function at the same instant may observe a half-written JMP and branch
+///   to garbage. There is no cross-thread coordination in this library.
+/// - **No shared-state protection.** `uninstall` frees the trampoline mapping;
+///   concurrent calls would race on the `munmap`.
+/// - **Target execution is global.** Even if you serialize access to the `InlineHook`
+///   struct, the *target function* can still be running on any thread at the moment
+///   you patch it.
+///
+/// ## Recommended usage
+///
+/// Install, enable/disable, and uninstall hooks from a single thread. Ideally, install
+/// hooks during process startup before spawning worker threads, and tear them down only
+/// after joining them.
+///
+/// ## Opting in to `Send` (advanced)
+///
+/// If your application serializes all hook operations *and* can quiesce threads that
+/// may be executing the target at the moment of a patch, you can opt in with:
+///
+/// ```ignore
+/// struct MyHook(rusthook::hook::InlineHook);
+/// unsafe impl Send for MyHook {}
+/// ```
+///
+/// `Sync` should not be opted in to — there is no safe way to share a live hook
+/// reference between threads given the non-atomic write behavior.
 pub struct InlineHook {
     function_name: String,
     installed: bool, // Is the original function actively patched
@@ -142,6 +177,10 @@ impl InlineHook {
         Ok(())
     }
 
+    /// Re-route the target to the detour after a previous `disable`.
+    ///
+    /// Performs a non-atomic ~14-byte write to the target prologue. See [`InlineHook`]'s
+    /// threading notes — this write races with any thread currently executing the target.
     pub fn enable(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(self.installed, "cannot enable a hook that is not installed");
         anyhow::ensure!(!self.active, "hook is already enabled");
@@ -152,6 +191,10 @@ impl InlineHook {
         Ok(())
     }
 
+    /// Re-route the target to the trampoline so calls run the original code.
+    ///
+    /// Performs a non-atomic ~14-byte write to the target prologue. See [`InlineHook`]'s
+    /// threading notes — this write races with any thread currently executing the target.
     pub fn disable(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.installed,
@@ -165,6 +208,11 @@ impl InlineHook {
         Ok(())
     }
 
+    /// Restore the target's original prologue and free the trampoline.
+    ///
+    /// Performs a non-atomic write to the target prologue and a `munmap` of the trampoline.
+    /// See [`InlineHook`]'s threading notes — must not run concurrently with other threads
+    /// executing the target or with any other hook operation.
     pub fn uninstall(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.installed,
@@ -263,6 +311,8 @@ pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
 
 /// Convenience function that resolves a symbol by name and installs a hook on it.
 ///
+/// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
+///
 /// # Safety
 /// `detour` must point to a valid function with a compatible calling convention.
 /// It is never dereferenced during installation — an invalid address will only crash
@@ -276,6 +326,8 @@ pub unsafe fn install_inline_hook(
 }
 
 /// Install a hook directly at a known address, without symbol resolution.
+///
+/// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
 ///
 /// # Safety
 /// `target` must point to a valid function entry point with enough bytes to fit the
