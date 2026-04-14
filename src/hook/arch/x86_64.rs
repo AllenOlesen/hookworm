@@ -4,6 +4,47 @@ use anyhow::Context;
 use std::slice;
 use zydis::{Decoder, Instruction, VisibleOperands};
 
+// x86_64 instructions are at most 15 bytes.
+const MAX_X86_64_INSTR_LEN: usize = 15;
+
+/// Decode a single instruction at `base`, reading only as many bytes as zydis needs.
+/// Starts at 1 byte and extends by 1 byte whenever zydis reports truncated input.
+/// This minimizes the over-read past the end of the target function, reducing the
+/// chance of faulting when the target is near the end of an executable mapping.
+///
+/// # Safety
+/// `base` must point to readable code memory. At least one byte must be readable;
+/// the function may read up to 15 bytes total but will stop as soon as the decoder
+/// reports a complete instruction.
+unsafe fn decode_one_instruction(
+    decoder: &Decoder,
+    base: *const u8,
+) -> anyhow::Result<Instruction<VisibleOperands>> {
+    // validate_code_ptr covers the maximum possible slice length up front so we don't
+    // need to re-check inside the loop. Any shorter slice with the same base is also valid.
+    validate_code_ptr(base, MAX_X86_64_INSTR_LEN)
+        .context("instruction address is invalid for incremental decode")?;
+
+    for len in 1..=MAX_X86_64_INSTR_LEN {
+        let buf = unsafe { slice::from_raw_parts(base, len) };
+        match decoder.decode_first::<VisibleOperands>(buf) {
+            // zydis returned a full instruction — done.
+            Ok(Some(instr)) => return Ok(instr),
+            // zydis reports Status::NoMoreData (truncated input) as Ok(None) — extend and retry.
+            Ok(None) => continue,
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "zydis decode error at {base:p} with {len} bytes: {e:?}"
+                ));
+            }
+        }
+    }
+
+    Err(anyhow::anyhow!(
+        "no complete instruction within {MAX_X86_64_INSTR_LEN} bytes at {base:p}"
+    ))
+}
+
 pub struct HookPrepareResult {
     pub trampoline_address: *const u8,
     pub overwrite_size: usize,
@@ -16,38 +57,24 @@ const JMP_STUB: [u8; 6] = [
          // PTR to function goes here
 ];
 
-// Total size of the JMP stub: 6 byte opcode + 8 byte absolute address
-pub const HOOK_SIZE: usize = JMP_STUB.len() + std::mem::size_of::<usize>();
-
-// This is how many bytes we read past the install location to ensure we read all of the last instruction
-pub const HOOK_SAFETY_MARGIN: usize = 0x10;
-
 fn get_original_instructions(
     target_address: *const u8,
     hook_len: usize,
 ) -> anyhow::Result<(Vec<Instruction<VisibleOperands>>, usize)> {
-    // x86_64 instruction size isn't fixed and we could only be partially replacing an instruction
-    // We need to decode the instructions and make sure we save off the full instructions that the hook would conflict with
+    // x86 instruction size isn't fixed and we could only be partially replacing an instruction.
+    // Decode full instructions incrementally, starting at the target and walking forward
+    // until we've covered enough bytes to fit the hook stub. Only reads as many bytes as
+    // the decoder actually consumes, so a small function near the end of a mapping is much
+    // less likely to fault than a fixed over-read would be.
     let decoder = Decoder::new64();
     let mut saved_instructions: Vec<Instruction<VisibleOperands>> = Vec::new();
     let mut offset: usize = 0;
-    let read_len = hook_len + HOOK_SAFETY_MARGIN;
-    validate_code_ptr(target_address, read_len)
-        .context("target address is invalid for instruction decoding")?;
-    let bytes = unsafe {
-        // Get the bytes that we will replace plus some margin
-        std::slice::from_raw_parts(target_address, read_len)
-    };
-    // Loop through the instructions until we have passed where the end of our hook will live
+
     while offset < hook_len {
-        let instr = decoder
-            .decode_first::<VisibleOperands>(&bytes[offset..])
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to decode at offset {offset} for {target_address:#?}: {e:?}"
-                )
-            })?
-            .context("no instruction found: safety margin too low or function too small")?;
+        let instr_ptr = (target_address as usize).wrapping_add(offset) as *const u8;
+        let instr = unsafe { decode_one_instruction(&decoder, instr_ptr) }.with_context(|| {
+            format!("failed to decode instruction at offset {offset} from {target_address:p}")
+        })?;
         println!("Instruction found: {instr:}");
         offset += instr.length as usize;
         saved_instructions.push(instr);

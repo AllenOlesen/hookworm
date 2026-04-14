@@ -119,17 +119,11 @@ impl InlineHook {
         anyhow::ensure!(!self.installed, "hook is already installed");
 
         // Prepare the hook: decode instructions, build trampoline, generate JMP bytes.
-        // make_writable needs to cover the safety margin that instruction decoding reads past the hook.
-        let writable_size = arch::HOOK_SIZE + arch::HOOK_SAFETY_MARGIN;
-        let guard = unsafe { PermissionGuard::make_writable(target_address, writable_size) }
-            .context("failed to make target writable")?;
-
+        // prepare_inline_hook only reads from the target (R|X is sufficient) and allocates
+        // its own executable memory for the trampoline — no write to target_address yet,
+        // so no PermissionGuard is needed here. write_code() below handles its own W toggle.
         let result = arch::prepare_inline_hook(target_address, detour_address)
             .context("arch-specific hook preparation failed")?;
-
-        guard
-            .restore()
-            .context("failed to restore original permissions")?;
 
         // Store the trampoline immediately so Drop can free it if write_code fails below.
         self.target_address = target_address;
