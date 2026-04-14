@@ -1,0 +1,619 @@
+mod arch;
+mod os;
+use anyhow::Context;
+use std::fmt;
+use std::marker::PhantomData;
+use std::ptr::copy_nonoverlapping;
+
+/// RAII guard that makes a code region writable and restores its original permissions on drop.
+/// If `restore()` is called explicitly, its result is returned to the caller; otherwise the
+/// Drop impl restores permissions on a best-effort basis (failures are logged, not propagated).
+///
+/// Ensures that code memory cannot be left writable if the caller returns early, panics,
+/// or forgets to restore.
+struct PermissionGuard {
+    address: *mut u8,
+    len: usize,
+    original_flags: i32,
+}
+
+impl PermissionGuard {
+    /// # Safety
+    /// `address` must be a valid pointer into executable code memory, and
+    /// `[address, address + len)` must lie within a single allocation.
+    unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<Self> {
+        let original_flags = unsafe { os::make_writable(address, len) }
+            .context("failed to make destination writable")?;
+        Ok(PermissionGuard {
+            address,
+            len,
+            original_flags,
+        })
+    }
+
+    /// Restore permissions explicitly, consuming the guard and returning any error.
+    /// Prefer this over letting Drop run so restore failures can be observed by the caller.
+    fn restore(self) -> anyhow::Result<()> {
+        let result =
+            unsafe { os::restore_permissions(self.address, self.len, self.original_flags) };
+        // Prevent Drop from restoring a second time.
+        std::mem::forget(self);
+        result
+    }
+}
+
+impl Drop for PermissionGuard {
+    fn drop(&mut self) {
+        if let Err(e) =
+            unsafe { os::restore_permissions(self.address, self.len, self.original_flags) }
+        {
+            log::error!(
+                "PermissionGuard: failed to restore permissions at {:p}: {:?}",
+                self.address,
+                e
+            );
+        }
+    }
+}
+
+/// Validate a raw pointer + length before constructing a slice over code memory.
+/// Does not verify the memory is actually readable — that is impossible without a SIGSEGV
+/// handler — but rejects the obvious garbage (null, zero-length, overflow) so bad input
+/// produces a clean error rather than UB.
+pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(!ptr.is_null(), "code pointer is null");
+    anyhow::ensure!(len > 0, "code range has zero length");
+    anyhow::ensure!(
+        (ptr as usize).checked_add(len).is_some(),
+        "code range {:p}+{len} overflows the address space",
+        ptr
+    );
+    // slice::from_raw_parts requires total size <= isize::MAX.
+    anyhow::ensure!(
+        len <= isize::MAX as usize,
+        "code range length {len} exceeds isize::MAX"
+    );
+    Ok(())
+}
+
+/// Handle to a single installed inline hook.
+///
+/// # Detour calling convention (platform-dependent)
+///
+/// The engine patches bytes — it doesn't know or care what ABI the target uses. The
+/// *detour* does: it must match the target's calling convention, otherwise you get
+/// silent stack corruption rather than a crash.
+///
+/// | Platform | Target ABI       | Detour declaration                    |
+/// | -------- | ---------------- | ------------------------------------- |
+/// | Linux    | System V x86_64  | `extern "C"`                          |
+/// | Windows  | Microsoft x64    | `extern "system"` (preferred) or `extern "C"` |
+///
+/// System V (Linux) passes the first six integer args in `RDI, RSI, RDX, RCX, R8, R9`.
+/// Microsoft x64 (Windows) uses `RCX, RDX, R8, R9` plus a 32-byte shadow space. On
+/// **x86_64 Windows specifically**, `extern "C"` and `extern "system"` both lower to
+/// Microsoft x64 — they're equivalent on this target. The `__cdecl` / `__stdcall`
+/// distinction only matters on 32-bit x86, which this library doesn't support. Use
+/// `extern "system"` when hooking Win32 APIs purely for clarity of intent and
+/// portability to potential future 32-bit support.
+///
+/// # Symbol resolution scope
+///
+/// [`InlineHook::install`] and [`resolve_symbol`] look up names in the main module
+/// only:
+/// - Linux: `dlsym(RTLD_DEFAULT, name)`
+/// - Windows: `GetProcAddress(GetModuleHandleW(NULL), name)`
+///
+/// To hook a symbol in a specific shared library / DLL, resolve the address yourself
+/// (`dlopen` + `dlsym`, or `LoadLibrary` + `GetProcAddress`) and pass it to
+/// [`InlineHook::install_at`].
+///
+/// # Unsupported use cases
+///
+/// These are inherent to inline hooking, not library bugs. The caller is responsible
+/// for staying inside the supported envelope.
+///
+/// ## Overlapping hooks
+///
+/// Two hooks whose patched prologues overlap will silently corrupt each other —
+/// uninstalling the first restores bytes that clobber the second hook's JMP. There is
+/// no global registry to detect this. Callers must ensure no two hook targets are
+/// within `overwrite_size` bytes of each other (in practice: don't hook two functions
+/// whose entry points are closer than ~24 bytes apart).
+///
+/// ## Threading
+///
+/// `InlineHook` is **`!Send` and `!Sync`** (enforced by the raw pointers it holds).
+/// This is intentional — hooking is fundamentally thread-hostile:
+///
+/// - **Non-atomic patches.** `enable` / `disable` / `uninstall` rewrite the target's
+///   prologue via a ~14-byte `copy_nonoverlapping`. Another thread executing the
+///   hooked function at the same instant may observe a half-written JMP and branch
+///   to garbage. There is no cross-thread coordination in this library.
+/// - **No shared-state protection.** `uninstall` frees the trampoline mapping;
+///   concurrent calls would race on the `munmap`.
+/// - **Target execution is global.** Even if you serialize access to the `InlineHook`
+///   struct, the *target function* can still be running on any thread at the moment
+///   you patch it.
+///
+/// ## Recommended usage
+///
+/// Install, enable/disable, and uninstall hooks from a single thread. Ideally, install
+/// hooks during process startup before spawning worker threads, and tear them down only
+/// after joining them.
+///
+/// ## Opting in to `Send` (advanced)
+///
+/// If your application serializes all hook operations *and* can quiesce threads that
+/// may be executing the target at the moment of a patch, you can opt in with:
+///
+/// ```ignore
+/// struct MyHook(hookworm::hook::InlineHook);
+/// unsafe impl Send for MyHook {}
+/// ```
+///
+/// `Sync` should not be opted in to — there is no safe way to share a live hook
+/// reference between threads given the non-atomic write behavior.
+pub struct InlineHook {
+    function_name: String,
+    installed: bool, // Is the original function actively patched
+    active: bool, // Is the patch on the original function directing to just resume the function, or into our destination
+    overwrite_size: usize,
+    target_address: *mut u8, // Where we are actually placing the hook and intercepting control flow
+    detour_address: *const u8, // The place the hook will jump to when active
+    trampoline_address: *const u8, // Where the replaced bytes of the function are saved + the jump to return to the original code
+    trampoline_size: usize,        // Total allocated size of the trampoline (for munmap)
+}
+
+impl InlineHook {
+    /// Install a hook by symbol name. Resolves the target via
+    /// [`resolve_symbol`] (main-module lookup on both Linux and Windows) then
+    /// delegates to [`Self::install_at`].
+    ///
+    /// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
+    ///
+    /// # Safety
+    /// `detour` must point to a valid function with a calling convention compatible
+    /// with the target. `detour` is never dereferenced during install — an invalid
+    /// address only crashes when the hooked function is called.
+    ///
+    /// # Errors
+    /// Returns `Err` if symbol lookup fails, the target's prologue can't be safely
+    /// hooked (too short, RIP-relative instructions, unmapped pages), executable
+    /// memory for the trampoline can't be allocated, or writing the hook stub fails.
+    pub unsafe fn install(name: &str, detour: *const u8) -> anyhow::Result<Self> {
+        let target = resolve_symbol(name)?;
+        unsafe { Self::install_at(name, target, detour) }
+    }
+
+    /// Install a hook directly at a known address, without symbol resolution.
+    ///
+    /// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
+    ///
+    /// # Safety
+    /// `target` must point to a valid function entry point. The target's prologue must
+    /// have at least **~14 bytes** of non-terminating instructions to fit the absolute-JMP
+    /// stub. The engine refuses to install if it detects a `ret` / unconditional `jmp` /
+    /// `ud2` before reaching that threshold, but cannot catch a function that ends without
+    /// a terminator in its first 14 bytes. For functions known to be short, use a
+    /// different hooking technique (GOT/IAT, trampoline at a larger landing pad) instead.
+    ///
+    /// `detour` must point to a valid function with a compatible calling convention.
+    /// It is never dereferenced during installation — an invalid address only crashes
+    /// when the hooked function is called.
+    ///
+    /// # Errors
+    /// Returns `Err` if the target's prologue can't be safely hooked (too short,
+    /// RIP-relative instructions, unmapped pages), executable memory for the trampoline
+    /// can't be allocated, or writing the hook stub fails.
+    pub unsafe fn install_at(
+        name: &str,
+        target: *mut u8,
+        detour: *const u8,
+    ) -> anyhow::Result<Self> {
+        // Prepare the hook: decode instructions, build trampoline, generate JMP bytes.
+        // prepare_inline_hook only reads from the target (R|X is sufficient) and allocates
+        // its own executable memory for the trampoline — no write to target yet,
+        // so no PermissionGuard is needed here. write_code() below handles its own W toggle.
+        let prepared = arch::prepare_inline_hook(target, detour)
+            .context("arch-specific hook preparation failed")
+            .with_context(|| format!("failed to install hook on {name}"))?;
+
+        // Construct with installed = false so Drop's fallback branch frees the trampoline
+        // if write_code fails below. `uninstall()` is only reachable once `installed = true`.
+        let mut hook = InlineHook {
+            function_name: name.to_string(),
+            installed: false,
+            active: false,
+            target_address: target,
+            detour_address: detour,
+            trampoline_address: prepared.trampoline_address,
+            trampoline_size: prepared.trampoline_size,
+            overwrite_size: prepared.overwrite_size,
+        };
+
+        write_code(target, &prepared.hook_bytes)
+            .context("failed to write hook bytes to target")
+            .with_context(|| format!("failed to install hook on {name}"))?;
+
+        log::debug!("installed hook for '{name}' at {target:p} -> {detour:p}");
+
+        hook.installed = true;
+        hook.active = true;
+        Ok(hook)
+    }
+
+    pub fn function_name(&self) -> &str {
+        &self.function_name
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.installed
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Address of the patched function entry point.
+    pub fn target_address(&self) -> *const u8 {
+        self.target_address
+    }
+
+    /// Address the hook redirects execution to when active.
+    pub fn detour_address(&self) -> *const u8 {
+        self.detour_address
+    }
+
+    /// Address of the trampoline — executable memory holding the target's original
+    /// displaced instructions followed by a JMP back into the target past the hook.
+    /// Calling through this pointer invokes the original function's behavior,
+    /// bypassing the detour.
+    ///
+    /// Valid for as long as the hook is installed; dangling after [`Self::uninstall`]
+    /// or after the `InlineHook` is dropped.
+    ///
+    /// For a type-safe alternative that returns a proper function pointer,
+    /// use [`TypedHook`] and its `original()` accessor.
+    pub fn trampoline(&self) -> *const u8 {
+        self.trampoline_address
+    }
+
+    /// Re-route the target to the detour after a previous `disable`.
+    ///
+    /// Performs a non-atomic ~14-byte write to the target prologue. See [`InlineHook`]'s
+    /// threading notes — this write races with any thread currently executing the target.
+    pub fn enable(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.installed, "cannot enable a hook that is not installed");
+        anyhow::ensure!(!self.active, "hook is already enabled");
+        let patch = arch::generate_abs_jmp(self.detour_address);
+        write_code(self.target_address, &patch)
+            .context("failed to update inline hook for enable")?;
+        self.active = true;
+        Ok(())
+    }
+
+    /// Re-route the target to the trampoline so calls run the original code.
+    ///
+    /// Performs a non-atomic ~14-byte write to the target prologue. See [`InlineHook`]'s
+    /// threading notes — this write races with any thread currently executing the target.
+    pub fn disable(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.installed,
+            "cannot disable a hook that is not installed"
+        );
+        anyhow::ensure!(self.active, "hook is already disabled");
+        let patch = arch::generate_abs_jmp(self.trampoline_address);
+        write_code(self.target_address, &patch)
+            .context("failed to update inline hook for disable")?;
+        self.active = false;
+        Ok(())
+    }
+
+    /// Restore the target's original prologue and free the trampoline.
+    ///
+    /// Performs a non-atomic write to the target prologue and a `munmap` of the trampoline.
+    /// See [`InlineHook`]'s threading notes — must not run concurrently with other threads
+    /// executing the target or with any other hook operation.
+    pub fn uninstall(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.installed,
+            "Cannot uninstall a hook that is not installed"
+        );
+
+        // Copy original bytes out of the trampoline before we free it.
+        validate_code_ptr(self.trampoline_address, self.overwrite_size)
+            .context("trampoline pointer is invalid")?;
+        let original_bytes =
+            unsafe { std::slice::from_raw_parts(self.trampoline_address, self.overwrite_size) }
+                .to_vec();
+
+        // Try to disable first so the target jumps to the trampoline (canonical execution).
+        // This is best-effort — if it fails, we still attempt the full restore below.
+        // Either write will target the same address with the same permissions, so if
+        // disable fails the restore will likely fail too, but we lose nothing by trying.
+        if self.active {
+            let _ = self.disable();
+        }
+
+        // Restore the original prologue. If this fails, the hook stays in disabled state
+        // (target -> trampoline -> original code) which is safe — the trampoline is kept
+        // alive so the program continues to work correctly. If disable also failed above,
+        // the target still points at the detour, which is at least a valid function.
+        write_code(self.target_address, &original_bytes)
+            .context("failed to write original bytes back to target")?;
+
+        // Consume the trampoline fields *before* the free syscall. If `free_executable`
+        // fails, the OS mapping may or may not have actually been released — we can't
+        // tell. Treat the pointer as committed either way so Drop's fallback branch
+        // doesn't double-free
+        let trampoline_addr =
+            std::mem::replace(&mut self.trampoline_address, std::ptr::null()) as *mut u8;
+        let trampoline_size = std::mem::replace(&mut self.trampoline_size, 0);
+        self.installed = false;
+
+        unsafe { os::free_executable(trampoline_addr, trampoline_size) }
+            .context("failed to free trampoline memory")?;
+
+        Ok(())
+    }
+}
+
+impl fmt::Debug for InlineHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InlineHook")
+            .field("function_name", &self.function_name)
+            .field("installed", &self.installed)
+            .field("active", &self.active)
+            .field("target_address", &self.target_address)
+            .field("detour_address", &self.detour_address)
+            .field("trampoline_address", &self.trampoline_address)
+            .field("overwrite_size", &self.overwrite_size)
+            .field("trampoline_size", &self.trampoline_size)
+            .finish()
+    }
+}
+
+impl Drop for InlineHook {
+    fn drop(&mut self) {
+        // Restore original bytes if the hook is still installed, so the target doesn't
+        // jump to the trampoline after we free it.
+        if self.installed
+            && let Err(e) = self.uninstall()
+        {
+            log::error!(
+                "failed to uninstall hook '{}' during drop: {:?}",
+                self.function_name,
+                e
+            );
+        }
+
+        // Free the trampoline if it wasn't already freed by uninstall (e.g. if the hook
+        // was never fully installed but the trampoline was allocated).
+        if !self.trampoline_address.is_null() && self.trampoline_size > 0 {
+            unsafe {
+                if let Err(e) =
+                    os::free_executable(self.trampoline_address as *mut u8, self.trampoline_size)
+                {
+                    log::error!(
+                        "failed to free trampoline for '{}': {:?}",
+                        self.function_name,
+                        e
+                    );
+                }
+            }
+            self.trampoline_address = std::ptr::null();
+            self.trampoline_size = 0;
+        }
+    }
+}
+
+/// Write raw bytes to code memory.
+/// Uses a PermissionGuard to ensure the page is never left writable, even on panic or
+/// early return. The guard's Drop will restore permissions on a best-effort basis if
+/// the explicit restore fails.
+///
+/// A post-copy permission restore failure does **not** fail the call:
+/// `copy_nonoverlapping` is infallible, so by the time restore runs the write is
+/// already committed and the hook state is correct.
+fn write_code(dest: *mut u8, src: &[u8]) -> anyhow::Result<()> {
+    validate_code_ptr(dest, src.len()).context("write_code target is invalid")?;
+    let guard = unsafe { PermissionGuard::make_writable(dest, src.len()) }?;
+    unsafe {
+        copy_nonoverlapping(src.as_ptr(), dest, src.len());
+    }
+    if let Err(e) = guard.restore() {
+        log::error!("write_code: post-write permission restore failed at {dest:p}: {e:?}");
+    }
+    Ok(())
+}
+
+/// Resolve a symbol name to its address in the current process.
+///
+/// Searches the main module only (`dlsym(RTLD_DEFAULT, ...)` on unix,
+/// `GetProcAddress(GetModuleHandleW(NULL), ...)` on Windows). For symbols in
+/// specific shared libraries / DLLs, resolve the address yourself and pass it
+/// to [`InlineHook::install_at`].
+///
+/// # Errors
+/// Returns `Err` if the symbol is not found in the main module or if `func_name`
+/// contains an interior null byte (can't be converted to a C string).
+pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
+    let func_addr =
+        os::resolve_symbol(func_name).context(format!("failed to resolve symbol '{func_name}'"))?;
+    log::debug!("resolved symbol '{func_name}' @ {func_addr:p}");
+    Ok(func_addr)
+}
+
+// -----------------------------------------------------------------------------
+// Typed hook wrapper
+// -----------------------------------------------------------------------------
+//
+// @todo ergonomic layer on top of TypedHook: a `static_detour!` macro that hides
+//       the `static OnceLock<TypedHook<...>>` boilerplate entirely. Expanded code
+//       would look like `retour-rs`'s static_detour! — users would write a
+//       closure body that calls `Hook.call(args)` to invoke the original, and
+//       the macro would generate the static plus a typed handle with
+//       .initialize/.enable/.disable/.call. Would still use a static under the
+//       hood (no way to avoid it without per-hook runtime codegen), just hide
+//       it from user code. Est. effort: ~half day for a single-arity version,
+//       ~1-2 days including variadic-style tuple arg support.
+
+/// Type-safe wrapper around [`InlineHook`] parameterized by the target's function
+/// pointer type `F`. Use when you want to call the original function from within
+/// a detour without hand-rolling `transmute`.
+///
+/// # Example
+///
+/// ```ignore
+/// use std::sync::OnceLock;
+/// use hookworm::hook::TypedHook;
+///
+/// type FooFn = extern "C" fn(i32) -> i32;
+///
+/// static FOO_HOOK: OnceLock<TypedHook<FooFn>> = OnceLock::new();
+///
+/// extern "C" fn my_detour(x: i32) -> i32 {
+///     let original = FOO_HOOK.get().unwrap().original();
+///     original(x) + 1
+/// }
+///
+/// fn install() {
+///     let hook = unsafe { TypedHook::install("foo", real_foo, my_detour) }
+///         .expect("hook install failed");
+///     FOO_HOOK.set(hook).ok();
+/// }
+/// ```
+///
+/// The `OnceLock` (or another static) is still needed because detours are
+/// invoked via raw JMP with no closure environment. See the `@todo` above for
+/// a planned macro that hides this boilerplate.
+///
+/// All threading, overlap, and calling-convention constraints from
+/// [`InlineHook`] apply here too — this wrapper adds type safety, not additional
+/// guarantees.
+// Per C-STRUCT-BOUNDS: keep the struct definition bound-free. `PhantomData<F>`
+// compiles for any F, and the `F: Copy` constraint only matters inside methods
+// that transmute F to/from a raw pointer. Putting it on the struct would force
+// callers to restate the bound in `impl` blocks for no benefit.
+pub struct TypedHook<F> {
+    inner: InlineHook,
+    _sig: PhantomData<F>,
+}
+
+// TypedHook is Send + Sync under a narrow invariant: after install, the only
+// methods reachable through a shared reference are `original()` and the
+// getters, all of which are pure pointer reads. The mutating lifecycle methods
+// (`enable` / `disable` / `uninstall`) take `&mut self` and therefore cannot
+// race via a shared reference — the borrow checker rules out the "concurrent
+// enable() from thread A while thread B is in the detour" case at the type
+// level. The bound on F doesn't change the safety proof (F is in PhantomData,
+// no F-values are stored), so we impl for all F.
+//
+// Callers who bypass `&mut` (e.g. by pulling the hook out of a static for
+// reconfiguration) inherit the same threading contract as `InlineHook`: serialize
+// all hook operations and quiesce threads inside the target during changes. See
+// the "Threading" section of `InlineHook`'s rustdoc for the full picture.
+unsafe impl<F> Send for TypedHook<F> {}
+unsafe impl<F> Sync for TypedHook<F> {}
+
+impl<F> fmt::Debug for TypedHook<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypedHook")
+            .field("signature", &std::any::type_name::<F>())
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl<F: Copy> TypedHook<F> {
+    /// Install a typed inline hook. `target` and `detour` must share the same
+    /// function pointer type `F`, which the compiler enforces.
+    ///
+    /// See [`InlineHook::install_at`] for the underlying safety and error contract.
+    ///
+    /// # Safety
+    /// Same as [`InlineHook::install_at`]: `target` must point to a valid function
+    /// entry point with at least ~14 bytes of non-terminating prologue, and the
+    /// detour's calling convention must match the target's. `F` must be a
+    /// pointer-sized function pointer type — the const assert below enforces the
+    /// size, but call-convention compatibility is the caller's responsibility.
+    ///
+    /// # Errors
+    /// Same as [`InlineHook::install_at`].
+    pub unsafe fn install(name: &str, target: F, detour: F) -> anyhow::Result<Self> {
+        const {
+            assert!(
+                size_of::<F>() == size_of::<*const u8>(),
+                "TypedHook::install: F must be a pointer-sized function pointer type"
+            );
+        }
+
+        // Safety: F is pointer-sized (checked above); the caller contract requires
+        // F to be a function pointer, so these transmutes produce valid code addresses.
+        let target_ptr = unsafe { std::mem::transmute_copy::<F, *mut u8>(&target) };
+        let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
+        let inner = unsafe { InlineHook::install_at(name, target_ptr, detour_ptr) }?;
+        Ok(TypedHook {
+            inner,
+            _sig: PhantomData,
+        })
+    }
+
+    /// Return the trampoline as a typed function pointer. Calling it runs the
+    /// target's original displaced instructions and resumes the function past
+    /// the hook — i.e. invokes the pre-hook behavior from inside your detour.
+    ///
+    /// Valid as long as the hook is installed; dangling after `uninstall()`.
+    pub fn original(&self) -> F {
+        // Compile-time assert that F is pointer-sized (function pointers are on
+        // every target this library supports). If someone parameterizes
+        // TypedHook<SomeStruct>, this fails to build with a clear message
+        // instead of silently miscopying bytes.
+        const {
+            assert!(
+                size_of::<F>() == size_of::<*const u8>(),
+                "TypedHook<F>: F must be a pointer-sized function pointer type"
+            );
+        }
+
+        let tramp = self.inner.trampoline();
+        // Safety: `F` is pointer-sized (checked above) and the caller supplied
+        // a matching function pointer type at install time. transmute_copy
+        // only copies min(size_of::<F>, size_of::<*const u8>) bytes, which the
+        // assert above proves is the full value.
+        unsafe { std::mem::transmute_copy::<*const u8, F>(&tramp) }
+    }
+
+    /// See [`InlineHook::enable`].
+    pub fn enable(&mut self) -> anyhow::Result<()> {
+        self.inner.enable()
+    }
+
+    /// See [`InlineHook::disable`].
+    pub fn disable(&mut self) -> anyhow::Result<()> {
+        self.inner.disable()
+    }
+
+    /// See [`InlineHook::uninstall`].
+    pub fn uninstall(&mut self) -> anyhow::Result<()> {
+        self.inner.uninstall()
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.inner.is_installed()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.is_active()
+    }
+
+    pub fn function_name(&self) -> &str {
+        self.inner.function_name()
+    }
+
+    /// Escape hatch: access the underlying untyped [`InlineHook`].
+    pub fn as_inner(&self) -> &InlineHook {
+        &self.inner
+    }
+}

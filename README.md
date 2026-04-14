@@ -1,0 +1,295 @@
+# hookworm
+
+Runtime inline function hooking for x86_64 Linux and Windows.
+
+Patch any function's prologue to redirect execution to a detour of your
+choosing, optionally calling the original from inside the detour. Written
+in Rust, layered so the engine is OS- and arch-agnostic, with
+platform-specific pieces confined to small modules.
+
+## Features
+
+- **x86_64 Linux and Windows** — single codebase, cfg-gated OS layer.
+- **Safe lifecycle** — install / enable / disable / uninstall, with
+  automatic cleanup on `Drop`.
+- **W^X compliant** — trampolines are allocated R|W, filled, then flipped
+  to R|X before any execution. Compatible with hardened kernels.
+- **Typed detours** — `TypedHook<F>` wraps a hook with a function-pointer
+  type and a typed `original()` accessor, so your detour can call the
+  pre-hook behavior without `transmute`.
+- **Incremental instruction decoding** — reads exactly the bytes zydis
+  needs, per instruction, rather than over-reading into adjacent pages.
+- **Flow-terminator detection** — refuses to hook functions too short to
+  safely patch, instead of silently overwriting whatever is laid out next.
+
+## Install
+
+From git (not published to crates.io):
+
+```toml
+[dependencies]
+hookworm = { git = "https://github.com/AllenOlesen/hookworm" }
+# Or, local path:
+# hookworm = { path = "../hookworm" }
+```
+
+The package and library names are both `hookworm`:
+
+```rust
+use hookworm::hook;
+```
+
+## Quick start
+
+### Basic hook on Linux
+
+```rust
+use hookworm::hook;
+
+#[inline(never)]
+extern "C" fn compute(x: i32) -> i32 {
+    x * 2
+}
+
+extern "C" fn my_detour(x: i32) -> i32 {
+    x + 1000 // completely replace the original behavior
+}
+
+fn main() -> anyhow::Result<()> {
+    assert_eq!(compute(5), 10);
+
+    // SAFETY: `compute` is a valid function entry point with a prologue
+    // larger than 14 bytes; `my_detour` has the same signature.
+    let _hook = unsafe {
+        hook::InlineHook::install_at(
+            "compute",
+            compute as *mut u8,
+            my_detour as *const u8,
+        )
+    }?;
+
+    assert_eq!(compute(5), 1005); // detour ran
+
+    // Dropping `_hook` restores the target's original prologue.
+    Ok(())
+}
+```
+
+### Basic hook on Windows
+
+Identical, except Win32 APIs require `extern "system"`. On x86_64 Windows
+`extern "C"` and `extern "system"` both lower to the Microsoft x64 ABI, so
+they're interchangeable here — but prefer `extern "system"` when hooking
+Win32 functions for clarity and portability.
+
+```rust
+use hookworm::hook;
+
+#[inline(never)]
+extern "system" fn my_message_box(arg: i32) -> i32 {
+    // stand-in for an actual Win32 call
+    arg * 3
+}
+
+extern "system" fn my_detour(arg: i32) -> i32 {
+    arg + 1
+}
+
+fn main() -> anyhow::Result<()> {
+    let _hook = unsafe {
+        hook::InlineHook::install_at(
+            "my_message_box",
+            my_message_box as *mut u8,
+            my_detour as *const u8,
+        )
+    }?;
+
+    assert_eq!(my_message_box(10), 11);
+    Ok(())
+}
+```
+
+To hook a symbol in a specific DLL (e.g. `MessageBoxW` in `user32.dll`),
+resolve the address via `GetProcAddress` yourself and pass it to
+`InlineHook::install_at`:
+
+```rust
+use hookworm::hook;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::core::w;
+
+unsafe fn install_message_box_hook(detour: *const u8) -> anyhow::Result<hook::InlineHook> {
+    let user32 = unsafe { GetModuleHandleW(w!("user32.dll")) };
+    anyhow::ensure!(!user32.is_null(), "user32.dll not loaded");
+
+    let target = unsafe { GetProcAddress(user32, c"MessageBoxW".as_ptr().cast()) }
+        .ok_or_else(|| anyhow::anyhow!("MessageBoxW not found"))?;
+
+    unsafe {
+        hook::InlineHook::install_at(
+            "MessageBoxW",
+            target as *mut u8,
+            detour,
+        )
+    }
+}
+```
+
+### Calling the original from your detour
+
+Use `TypedHook<F>` — the function-pointer type parameter lets you get a
+typed original back. The hook handle needs to live somewhere the detour
+can reach; a `static OnceLock` is the canonical pattern.
+
+```rust
+use hookworm::hook::TypedHook;
+use std::sync::OnceLock;
+
+type ComputeFn = extern "C" fn(i32) -> i32;
+
+static COMPUTE_HOOK: OnceLock<TypedHook<ComputeFn>> = OnceLock::new();
+
+#[inline(never)]
+extern "C" fn compute(x: i32) -> i32 {
+    x * 2
+}
+
+extern "C" fn logging_detour(x: i32) -> i32 {
+    let original = COMPUTE_HOOK.get().unwrap().original();
+    println!("compute({x}) was called");
+    let result = original(x);
+    println!("  returned {result}");
+    result
+}
+
+fn main() -> anyhow::Result<()> {
+    // SAFETY: detour signature matches target; the detour doesn't escape
+    // the hook's lifetime.
+    let hook = unsafe {
+        TypedHook::install(
+            "compute",
+            compute as ComputeFn,
+            logging_detour as ComputeFn,
+        )
+    }?;
+    COMPUTE_HOOK
+        .set(hook)
+        .map_err(|_| anyhow::anyhow!("hook already set"))?;
+
+    // Prints "compute(21) was called" / "  returned 42" and returns 42.
+    assert_eq!(compute(21), 42);
+    Ok(())
+}
+```
+
+### Symbol-name resolution (Linux)
+
+When the target lives in the main executable, name-based installation
+works:
+
+```rust
+use hookworm::hook;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn exported_fn() -> u64 {
+    12345
+}
+
+extern "C" fn detour() -> u64 {
+    99
+}
+
+fn main() -> anyhow::Result<()> {
+    // Uses dlsym under the hood. Requires -rdynamic when hooking symbols
+    // defined in the main binary (already set in .cargo/config.toml).
+    let _hook = unsafe {
+        hook::InlineHook::install("exported_fn", detour as *const u8)
+    }?;
+
+    assert_eq!(exported_fn(), 99);
+    Ok(())
+}
+```
+
+On Windows, name-based lookup searches the main module only (equivalent
+to `GetProcAddress(GetModuleHandleW(NULL), ...)`) — for functions in
+loaded DLLs, resolve the address yourself as shown above.
+
+## Platform notes
+
+### Calling conventions
+
+| Platform | Target ABI       | Detour declaration                            |
+| -------- | ---------------- | --------------------------------------------- |
+| Linux    | System V x86_64  | `extern "C"`                                  |
+| Windows  | Microsoft x64    | `extern "system"` (preferred) or `extern "C"` |
+
+Mismatched calling conventions cause silent stack corruption, not a
+clean crash.
+
+### Threading
+
+`InlineHook` and `TypedHook` are only safe to install / enable / disable /
+uninstall from a single thread. The patch itself is a non-atomic ~14-byte
+write; a thread executing the target mid-patch can observe a partial
+JMP and branch to garbage. Best practice: install hooks during process
+startup before spawning workers; tear them down after joining.
+
+`TypedHook<F>` is `Send + Sync` only because its mutating methods require
+`&mut self`, so the borrow checker prevents the "racing enable/disable"
+pattern through a shared reference. The narrow invariant is documented
+in the type's rustdoc.
+
+### Target function requirements
+
+- Entry point must have at least ~14 bytes of non-terminating instructions.
+  Very small leaf functions (e.g. `mov eax, X; ret` in 5 bytes) will be
+  rejected at install time with a clear error.
+- Prologue must not contain RIP-relative instructions in the first
+  14 bytes. Typical compiler-emitted prologues (`push rbp; mov rbp, rsp;
+  sub rsp, N`) don't.
+
+## Build and test
+
+```bash
+# Linux (native)
+cargo build
+cargo clippy
+cargo test -- --test-threads=1       # tests mutate shared code memory
+
+# Windows (cross-compile from Linux)
+cargo build --target x86_64-pc-windows-gnu
+
+# Windows (native)
+cargo build --target x86_64-pc-windows-msvc
+```
+
+Tests require `--test-threads=1` because they modify code memory that's
+shared across the test binary.
+
+## Further reading
+
+- `CLAUDE.md` — architecture overview, build/test instructions, code
+  conventions, and the library's supported-use-case envelope.
+- `KNOWN_ISSUES.md` — audit findings (most resolved; one open item) and
+  tracked future work (RIP-relative relocation, `static_detour!` macro,
+  caller-provided target length).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
+
+The Apache 2.0 license applies to the entire repository history,
+including all commits made before the `LICENSE` file was added. All
+prior contributions are retroactively licensed under Apache 2.0 by the
+copyright holder.
+
+```
+Copyright 2026 Allen Olesen
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+```

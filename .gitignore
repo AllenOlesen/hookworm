@@ -1,3 +1,5 @@
 /target
 scratch
 a.out
+.vscode
+.claude/settings.json

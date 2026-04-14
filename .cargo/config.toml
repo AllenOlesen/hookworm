@@ -1,0 +1,7 @@
+# -rdynamic exports the test binary's symbols so the Linux-only
+# resolve_symbol / InlineHook::install(name) tests in tests/hook_test.rs can
+# locate them via dlsym(). Linux-only — the flag is a gcc/binutils linker
+# option and breaks the MSVC/MinGW link on Windows. Other tests use raw
+# function addresses via InlineHook::install_at and don't need this.
+[target.'cfg(target_os = "linux")']
+rustflags = ["-C", "link-args=-rdynamic"]
