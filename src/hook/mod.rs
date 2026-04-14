@@ -76,7 +76,20 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> anyhow::Result<()
 
 /// Handle to a single installed inline hook.
 ///
-/// # Threading
+/// # Unsupported use cases
+///
+/// These are inherent to inline hooking, not library bugs. The caller is responsible
+/// for staying inside the supported envelope.
+///
+/// ## Overlapping hooks
+///
+/// Two hooks whose patched prologues overlap will silently corrupt each other —
+/// uninstalling the first restores bytes that clobber the second hook's JMP. There is
+/// no global registry to detect this. Callers must ensure no two hook targets are
+/// within `overwrite_size` bytes of each other (in practice: don't hook two functions
+/// whose entry points are closer than ~24 bytes apart).
+///
+/// ## Threading
 ///
 /// `InlineHook` is **`!Send` and `!Sync`** (enforced by the raw pointers it holds).
 /// This is intentional — hooking is fundamentally thread-hostile:
