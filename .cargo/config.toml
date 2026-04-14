@@ -1,2 +1,7 @@
-[target.x86_64-unknown-linux-gnu]
+# -rdynamic exports the test binary's symbols so the integration tests in
+# tests/hook_test.rs can locate them via dlsym(). Linux-only — the flag is a
+# gcc/binutils linker option and breaks the MSVC/MinGW link on Windows.
+# When task 6 rewrites tests against install_inline_hook_at (raw addresses),
+# this whole section can be removed.
+[target.'cfg(target_os = "linux")']
 rustflags = ["-C", "link-args=-rdynamic"]
