@@ -89,14 +89,18 @@ pub unsafe fn restore_permissions(address: *mut u8, len: usize, flags: i32) -> a
 }
 
 /// Allocate a region of executable memory and copy `data` into it.
-/// Returns a pointer to the allocated region.
-/// @todo downgrade permissions to R|X after the copy completes
+/// Returns a pointer to the allocated region, mapped R|X (not writable).
+///
+/// Follows W^X: the mapping is never simultaneously writable and executable.
+/// mmap it as R|W, copy the bytes in, then mprotect to R|X. This is compatible
+/// with hardened kernels (grsecurity, SELinux in strict mode, some embedded
+/// policies) that refuse to create R|W|X mappings at all.
 pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
     let mmapped_ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
             data.len(),
-            PROT_READ | PROT_WRITE | PROT_EXEC,
+            PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANON,
             -1,
             0,
@@ -112,6 +116,20 @@ pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
 
     unsafe {
         std::ptr::copy_nonoverlapping(data.as_ptr(), mmapped_ptr, data.len());
+    }
+
+    // Flip to R|X now that the bytes are in place. If this fails, unmap so we
+    // don't leak — the caller was promised an executable allocation or an error.
+    let ret = unsafe { libc::mprotect(mmapped_ptr.cast(), data.len(), PROT_READ | PROT_EXEC) };
+    if ret != 0 {
+        let err = errno().0;
+        unsafe {
+            libc::munmap(mmapped_ptr.cast(), data.len());
+        }
+        return Err(anyhow!(
+            "mprotect R|X downgrade failed for {len} bytes at {mmapped_ptr:p}: errno {err}",
+            len = data.len(),
+        ));
     }
 
     Ok(mmapped_ptr)
