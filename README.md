@@ -61,7 +61,7 @@ fn main() -> anyhow::Result<()> {
     // SAFETY: `compute` is a valid function entry point with a prologue
     // larger than 14 bytes; `my_detour` has the same signature.
     let _hook = unsafe {
-        hook::install_inline_hook_at(
+        hook::InlineHook::install_at(
             "compute",
             compute as *mut u8,
             my_detour as *const u8,
@@ -97,7 +97,7 @@ extern "system" fn my_detour(arg: i32) -> i32 {
 
 fn main() -> anyhow::Result<()> {
     let _hook = unsafe {
-        hook::install_inline_hook_at(
+        hook::InlineHook::install_at(
             "my_message_box",
             my_message_box as *mut u8,
             my_detour as *const u8,
@@ -111,7 +111,7 @@ fn main() -> anyhow::Result<()> {
 
 To hook a symbol in a specific DLL (e.g. `MessageBoxW` in `user32.dll`),
 resolve the address via `GetProcAddress` yourself and pass it to
-`install_inline_hook_at`:
+`InlineHook::install_at`:
 
 ```rust
 use hookworm::hook;
@@ -126,7 +126,7 @@ unsafe fn install_message_box_hook(detour: *const u8) -> anyhow::Result<hook::In
         .ok_or_else(|| anyhow::anyhow!("MessageBoxW not found"))?;
 
     unsafe {
-        hook::install_inline_hook_at(
+        hook::InlineHook::install_at(
             "MessageBoxW",
             target as *mut u8,
             detour,
@@ -142,7 +142,7 @@ typed original back. The hook handle needs to live somewhere the detour
 can reach; a `static OnceLock` is the canonical pattern.
 
 ```rust
-use hookworm::hook::{TypedHook, install_typed_hook};
+use hookworm::hook::TypedHook;
 use std::sync::OnceLock;
 
 type ComputeFn = extern "C" fn(i32) -> i32;
@@ -166,7 +166,7 @@ fn main() -> anyhow::Result<()> {
     // SAFETY: detour signature matches target; the detour doesn't escape
     // the hook's lifetime.
     let hook = unsafe {
-        install_typed_hook(
+        TypedHook::install(
             "compute",
             compute as ComputeFn,
             logging_detour as ComputeFn,
@@ -203,7 +203,7 @@ fn main() -> anyhow::Result<()> {
     // Uses dlsym under the hood. Requires -rdynamic when hooking symbols
     // defined in the main binary (already set in .cargo/config.toml).
     let _hook = unsafe {
-        hook::install_inline_hook("exported_fn", detour as *const u8)
+        hook::InlineHook::install("exported_fn", detour as *const u8)
     }?;
 
     assert_eq!(exported_fn(), 99);

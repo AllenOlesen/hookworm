@@ -99,14 +99,14 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> anyhow::Result<()
 ///
 /// # Symbol resolution scope
 ///
-/// [`install_inline_hook`] and [`resolve_symbol`] look up names in the main module
+/// [`InlineHook::install`] and [`resolve_symbol`] look up names in the main module
 /// only:
 /// - Linux: `dlsym(RTLD_DEFAULT, name)`
 /// - Windows: `GetProcAddress(GetModuleHandleW(NULL), name)`
 ///
 /// To hook a symbol in a specific shared library / DLL, resolve the address yourself
 /// (`dlopen` + `dlsym`, or `LoadLibrary` + `GetProcAddress`) and pass it to
-/// [`install_inline_hook_at`].
+/// [`InlineHook::install_at`].
 ///
 /// # Unsupported use cases
 ///
@@ -166,17 +166,81 @@ pub struct InlineHook {
 }
 
 impl InlineHook {
-    fn new(name: String) -> Self {
-        InlineHook {
-            function_name: name,
-            target_address: std::ptr::null_mut(),
+    /// Install a hook by symbol name. Resolves the target via
+    /// [`resolve_symbol`] (main-module lookup on both Linux and Windows) then
+    /// delegates to [`Self::install_at`].
+    ///
+    /// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
+    ///
+    /// # Safety
+    /// `detour` must point to a valid function with a calling convention compatible
+    /// with the target. `detour` is never dereferenced during install — an invalid
+    /// address only crashes when the hooked function is called.
+    ///
+    /// # Errors
+    /// Returns `Err` if symbol lookup fails, the target's prologue can't be safely
+    /// hooked (too short, RIP-relative instructions, unmapped pages), executable
+    /// memory for the trampoline can't be allocated, or writing the hook stub fails.
+    pub unsafe fn install(name: &str, detour: *const u8) -> anyhow::Result<Self> {
+        let target = resolve_symbol(name)?;
+        unsafe { Self::install_at(name, target, detour) }
+    }
+
+    /// Install a hook directly at a known address, without symbol resolution.
+    ///
+    /// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
+    ///
+    /// # Safety
+    /// `target` must point to a valid function entry point. The target's prologue must
+    /// have at least **~14 bytes** of non-terminating instructions to fit the absolute-JMP
+    /// stub. The engine refuses to install if it detects a `ret` / unconditional `jmp` /
+    /// `ud2` before reaching that threshold, but cannot catch a function that ends without
+    /// a terminator in its first 14 bytes. For functions known to be short, use a
+    /// different hooking technique (GOT/IAT, trampoline at a larger landing pad) instead.
+    ///
+    /// `detour` must point to a valid function with a compatible calling convention.
+    /// It is never dereferenced during installation — an invalid address only crashes
+    /// when the hooked function is called.
+    ///
+    /// # Errors
+    /// Returns `Err` if the target's prologue can't be safely hooked (too short,
+    /// RIP-relative instructions, unmapped pages), executable memory for the trampoline
+    /// can't be allocated, or writing the hook stub fails.
+    pub unsafe fn install_at(
+        name: &str,
+        target: *mut u8,
+        detour: *const u8,
+    ) -> anyhow::Result<Self> {
+        // Prepare the hook: decode instructions, build trampoline, generate JMP bytes.
+        // prepare_inline_hook only reads from the target (R|X is sufficient) and allocates
+        // its own executable memory for the trampoline — no write to target yet,
+        // so no PermissionGuard is needed here. write_code() below handles its own W toggle.
+        let prepared = arch::prepare_inline_hook(target, detour)
+            .context("arch-specific hook preparation failed")
+            .with_context(|| format!("failed to install hook on {name}"))?;
+
+        // Construct with installed = false so Drop's fallback branch frees the trampoline
+        // if write_code fails below. `uninstall()` is only reachable once `installed = true`.
+        let mut hook = InlineHook {
+            function_name: name.to_string(),
             installed: false,
-            detour_address: std::ptr::null(),
             active: false,
-            trampoline_address: std::ptr::null(),
-            trampoline_size: 0,
-            overwrite_size: 0,
-        }
+            target_address: target,
+            detour_address: detour,
+            trampoline_address: prepared.trampoline_address,
+            trampoline_size: prepared.trampoline_size,
+            overwrite_size: prepared.overwrite_size,
+        };
+
+        write_code(target, &prepared.hook_bytes)
+            .context("failed to write hook bytes to target")
+            .with_context(|| format!("failed to install hook on {name}"))?;
+
+        log::debug!("installed hook for '{name}' at {target:p} -> {detour:p}");
+
+        hook.installed = true;
+        hook.active = true;
+        Ok(hook)
     }
 
     pub fn function_name(&self) -> &str {
@@ -213,40 +277,6 @@ impl InlineHook {
     /// use [`TypedHook`] and its `original()` accessor.
     pub fn trampoline(&self) -> *const u8 {
         self.trampoline_address
-    }
-
-    fn install(
-        &mut self,
-        target_address: *mut u8,
-        detour_address: *const u8,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.installed, "hook is already installed");
-
-        // Prepare the hook: decode instructions, build trampoline, generate JMP bytes.
-        // prepare_inline_hook only reads from the target (R|X is sufficient) and allocates
-        // its own executable memory for the trampoline — no write to target_address yet,
-        // so no PermissionGuard is needed here. write_code() below handles its own W toggle.
-        let result = arch::prepare_inline_hook(target_address, detour_address)
-            .context("arch-specific hook preparation failed")?;
-
-        // Store the trampoline immediately so Drop can free it if write_code fails below.
-        self.target_address = target_address;
-        self.detour_address = detour_address;
-        self.trampoline_address = result.trampoline_address;
-        self.trampoline_size = result.trampoline_size;
-        self.overwrite_size = result.overwrite_size;
-
-        // Write the JMP stub to the target
-        write_code(target_address, &result.hook_bytes)
-            .context("failed to write hook bytes to target")?;
-        log::debug!(
-            "installed hook for '{}' at {target_address:p} -> {detour_address:p}",
-            self.function_name
-        );
-
-        self.installed = true;
-        self.active = true;
-        Ok(())
     }
 
     /// Re-route the target to the detour after a previous `disable`.
@@ -403,55 +433,16 @@ fn write_code(dest: *mut u8, src: &[u8]) -> anyhow::Result<()> {
 /// Searches the main module only (`dlsym(RTLD_DEFAULT, ...)` on unix,
 /// `GetProcAddress(GetModuleHandleW(NULL), ...)` on Windows). For symbols in
 /// specific shared libraries / DLLs, resolve the address yourself and pass it
-/// to [`install_inline_hook_at`].
+/// to [`InlineHook::install_at`].
+///
+/// # Errors
+/// Returns `Err` if the symbol is not found in the main module or if `func_name`
+/// contains an interior null byte (can't be converted to a C string).
 pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
     let func_addr =
         os::resolve_symbol(func_name).context(format!("failed to resolve symbol '{func_name}'"))?;
     log::debug!("resolved symbol '{func_name}' @ {func_addr:p}");
     Ok(func_addr)
-}
-
-/// Convenience function that resolves a symbol by name and installs a hook on it.
-///
-/// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
-///
-/// # Safety
-/// `detour` must point to a valid function with a compatible calling convention.
-/// It is never dereferenced during installation — an invalid address will only crash
-/// when the hooked function is called.
-pub unsafe fn install_inline_hook(
-    func_name: &str,
-    detour: *const u8,
-) -> anyhow::Result<InlineHook> {
-    let target = resolve_symbol(func_name)?;
-    unsafe { install_inline_hook_at(func_name, target, detour) }
-}
-
-/// Install a hook directly at a known address, without symbol resolution.
-///
-/// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
-///
-/// # Safety
-/// `target` must point to a valid function entry point. The target must have at least
-/// **~14 bytes** of non-terminating instructions in its prologue — enough to fit the
-/// absolute-JMP stub. The engine refuses to install if it detects a `ret` / unconditional
-/// `jmp` / `ud2` before reaching that threshold, but cannot catch a function that ends
-/// without a terminator in its first 14 bytes (e.g. the stub's last instruction is cut
-/// short by the end of the mapped code). For functions known to be short, use a different
-/// hooking technique (GOT/IAT, trampoline at a larger landing pad) instead.
-///
-/// `detour` must point to a valid function with a compatible calling convention.
-/// It is never dereferenced during installation — an invalid address will only crash
-/// when the hooked function is called.
-pub unsafe fn install_inline_hook_at(
-    name: &str,
-    target: *mut u8,
-    detour: *const u8,
-) -> anyhow::Result<InlineHook> {
-    let mut hook = InlineHook::new(name.to_string());
-    hook.install(target, detour)
-        .context(format!("failed to install hook on {:}", hook.function_name))?;
-    Ok(hook)
 }
 
 // -----------------------------------------------------------------------------
@@ -476,7 +467,7 @@ pub unsafe fn install_inline_hook_at(
 ///
 /// ```ignore
 /// use std::sync::OnceLock;
-/// use hookworm::hook::{TypedHook, install_typed_hook};
+/// use hookworm::hook::TypedHook;
 ///
 /// type FooFn = extern "C" fn(i32) -> i32;
 ///
@@ -488,7 +479,7 @@ pub unsafe fn install_inline_hook_at(
 /// }
 ///
 /// fn install() {
-///     let hook = unsafe { install_typed_hook("foo", real_foo, my_detour) }
+///     let hook = unsafe { TypedHook::install("foo", real_foo, my_detour) }
 ///         .expect("hook install failed");
 ///     FOO_HOOK.set(hook).ok();
 /// }
@@ -536,6 +527,39 @@ impl<F> fmt::Debug for TypedHook<F> {
 }
 
 impl<F: Copy> TypedHook<F> {
+    /// Install a typed inline hook. `target` and `detour` must share the same
+    /// function pointer type `F`, which the compiler enforces.
+    ///
+    /// See [`InlineHook::install_at`] for the underlying safety and error contract.
+    ///
+    /// # Safety
+    /// Same as [`InlineHook::install_at`]: `target` must point to a valid function
+    /// entry point with at least ~14 bytes of non-terminating prologue, and the
+    /// detour's calling convention must match the target's. `F` must be a
+    /// pointer-sized function pointer type — the const assert below enforces the
+    /// size, but call-convention compatibility is the caller's responsibility.
+    ///
+    /// # Errors
+    /// Same as [`InlineHook::install_at`].
+    pub unsafe fn install(name: &str, target: F, detour: F) -> anyhow::Result<Self> {
+        const {
+            assert!(
+                size_of::<F>() == size_of::<*const u8>(),
+                "TypedHook::install: F must be a pointer-sized function pointer type"
+            );
+        }
+
+        // Safety: F is pointer-sized (checked above); the caller contract requires
+        // F to be a function pointer, so these transmutes produce valid code addresses.
+        let target_ptr = unsafe { std::mem::transmute_copy::<F, *mut u8>(&target) };
+        let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
+        let inner = unsafe { InlineHook::install_at(name, target_ptr, detour_ptr) }?;
+        Ok(TypedHook {
+            inner,
+            _sig: PhantomData,
+        })
+    }
+
     /// Return the trampoline as a typed function pointer. Calling it runs the
     /// target's original displaced instructions and resumes the function past
     /// the hook — i.e. invokes the pre-hook behavior from inside your detour.
@@ -592,36 +616,4 @@ impl<F: Copy> TypedHook<F> {
     pub fn as_inner(&self) -> &InlineHook {
         &self.inner
     }
-}
-
-/// Install a typed inline hook. `target` and `detour` must share the same
-/// function pointer type `F`, which the compiler enforces.
-///
-/// See [`install_inline_hook_at`] for the underlying safety contract.
-///
-/// # Safety
-/// Same as [`install_inline_hook_at`]: `target` must point to a valid function
-/// entry point with at least ~14 bytes of non-terminating prologue, and the
-/// detour's calling convention must match the target's.
-pub unsafe fn install_typed_hook<F: Copy>(
-    name: &str,
-    target: F,
-    detour: F,
-) -> anyhow::Result<TypedHook<F>> {
-    const {
-        assert!(
-            size_of::<F>() == size_of::<*const u8>(),
-            "install_typed_hook: F must be a pointer-sized function pointer type"
-        );
-    }
-
-    // Safety: F is pointer-sized (checked above); the caller contract requires
-    // F to be a function pointer, so these transmutes produce valid code addresses.
-    let target_ptr = unsafe { std::mem::transmute_copy::<F, *mut u8>(&target) };
-    let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
-    let inner = unsafe { install_inline_hook_at(name, target_ptr, detour_ptr) }?;
-    Ok(TypedHook {
-        inner,
-        _sig: PhantomData,
-    })
 }

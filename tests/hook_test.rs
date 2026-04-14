@@ -28,7 +28,7 @@ macro_rules! define_target {
 macro_rules! install {
     ($target:ident) => {
         unsafe {
-            hook::install_inline_hook_at(
+            hook::InlineHook::install_at(
                 stringify!($target),
                 $target as *mut u8,
                 test_destination as *const u8,
@@ -202,7 +202,7 @@ fn test_double_install_returns_error() {
 
     // Second install on the same target should error — the prologue is already patched
     let result = unsafe {
-        hook::install_inline_hook_at(
+        hook::InlineHook::install_at(
             "test_target_double_install",
             test_target_double_install as *mut u8,
             test_destination as *const u8,
@@ -305,7 +305,7 @@ fn test_typed_hook_detour_can_call_original() {
     assert_eq!(test_target_typed_hook(), ORIGINAL_RESULT);
 
     let hook = unsafe {
-        hook::install_typed_hook(
+        hook::TypedHook::install(
             "test_target_typed_hook",
             test_target_typed_hook as TypedTargetFn,
             typed_detour_adds_one_to_original as TypedTargetFn,
@@ -335,7 +335,7 @@ fn test_typed_hook_detour_can_call_original() {
 // On Linux, -rdynamic (configured in .cargo/config.toml) makes the `pub
 // extern "C"` symbol below reachable via dlsym, so we keep two tests there
 // that exercise the symbol-resolution path end-to-end. Dropping these would
-// leave `resolve_symbol` and the name-based `install_inline_hook` untested.
+// leave `resolve_symbol` and the name-based `InlineHook::install` untested.
 
 #[cfg(target_os = "linux")]
 #[inline(never)]
@@ -365,10 +365,10 @@ fn test_resolve_symbol_returns_correct_address() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn test_install_inline_hook_by_name() {
+fn test_inline_hook_install_by_name() {
     // End-to-end: name resolution → install → detour fires.
     let _hook = unsafe {
-        hook::install_inline_hook("test_target_resolve_symbol", test_destination as *const u8)
+        hook::InlineHook::install("test_target_resolve_symbol", test_destination as *const u8)
     }
     .expect("failed to install via symbol name");
 

@@ -11,7 +11,7 @@
 //! drop:
 //!
 //! ```ignore
-//! use hookworm::hook::{TypedHook, install_typed_hook};
+//! use hookworm::hook::TypedHook;
 //! use std::sync::OnceLock;
 //!
 //! type ComputeFn = extern "C" fn(i32) -> i32;
@@ -27,7 +27,7 @@
 //!
 //! # fn main() -> anyhow::Result<()> {
 //! let hook = unsafe {
-//!     install_typed_hook("compute", compute as ComputeFn, detour as ComputeFn)
+//!     TypedHook::install("compute", compute as ComputeFn, detour as ComputeFn)
 //! }?;
 //! COMPUTE_HOOK.set(hook).ok();
 //! assert_eq!(compute(21), 43); // 21 * 2 + 1
@@ -35,7 +35,7 @@
 //! ```
 //!
 //! For raw-pointer installation and symbol-name resolution, see
-//! [`hook::install_inline_hook_at`] and [`hook::install_inline_hook`].
+//! [`hook::InlineHook::install_at`] and [`hook::InlineHook::install`].
 //!
 //! ## Key types
 //!

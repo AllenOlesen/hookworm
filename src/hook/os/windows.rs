@@ -150,7 +150,7 @@ pub unsafe fn free_executable(ptr: *mut u8, _len: usize) -> anyhow::Result<()> {
 
 /// Resolve a symbol by name in the current process's main module (equivalent to
 /// `GetProcAddress(GetModuleHandle(NULL), name)`). To hook a symbol in a specific
-/// DLL, use `install_inline_hook_at` with an address obtained via manual
+/// DLL, use `InlineHook::install_at` with an address obtained via manual
 /// `GetModuleHandleW` + `GetProcAddress`.
 pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
     let lib = libloading::os::windows::Library::this()

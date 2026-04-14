@@ -2,7 +2,7 @@
 // @todo add a "raw_syscalls" feature flag that swaps unix.rs for a unix_raw.rs using inline asm
 //       syscalls (mmap=9, mprotect=10) instead of libc, eliminating libc/errno/libloading deps.
 //       resolve_symbol would either do manual ELF parsing or return an error directing callers
-//       to use install_inline_hook_at with raw addresses.
+//       to use InlineHook::install_at with raw addresses.
 // @todo add no_std + alloc support, stacked on raw_syscalls. Requires: replacing std types
 //       with alloc/core equivalents (String, Vec, CString), configuring anyhow and log with
 //       default-features=false, and verifying zydis no_std compatibility. Enables use in
