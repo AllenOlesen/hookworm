@@ -2,10 +2,32 @@ use crate::hook::os;
 use crate::hook::validate_code_ptr;
 use anyhow::Context;
 use std::slice;
-use zydis::{Decoder, Instruction, VisibleOperands};
+use zydis::{Decoder, Instruction, Mnemonic, VisibleOperands};
 
 // x86_64 instructions are at most 15 bytes.
 const MAX_X86_64_INSTR_LEN: usize = 15;
+
+/// Mnemonics that terminate a basic block and cannot fall through to the next byte.
+/// If we hit one of these before covering `hook_len` bytes during prologue decode,
+/// the target function is too short to safely hook — continuing would walk into
+/// adjacent code (padding, another function) that we'd then silently overwrite with
+/// the JMP stub.
+///
+/// Excludes conditional jumps (execution can still fall through) and INT3 / NOP
+/// (often appear mid-function as debugger breaks or alignment padding, not
+/// termination). Tail-call JMPs are caught both here and by the RIP-relative check
+/// in generate_trampoline — either rejection is fine.
+fn is_flow_terminator(mnemonic: Mnemonic) -> bool {
+    matches!(
+        mnemonic,
+        Mnemonic::RET
+            | Mnemonic::JMP
+            | Mnemonic::UD2
+            | Mnemonic::IRET
+            | Mnemonic::IRETD
+            | Mnemonic::IRETQ
+    )
+}
 
 /// Decode a single instruction at `base`, reading only as many bytes as zydis needs.
 /// Starts at 1 byte and extends by 1 byte whenever zydis reports truncated input.
@@ -66,18 +88,43 @@ fn get_original_instructions(
     // until we've covered enough bytes to fit the hook stub. Only reads as many bytes as
     // the decoder actually consumes, so a small function near the end of a mapping is much
     // less likely to fault than a fixed over-read would be.
+    //
+    // @todo accept an optional caller-provided target length so we can refuse hooks
+    //       on functions known to be shorter than `hook_len` without relying on the
+    //       flow-terminator heuristic below. The heuristic covers the common cases
+    //       (ret / tail-jmp / ud2) but misses functions that end without a
+    //       terminator in their first 14 bytes (e.g. a long straight-line body).
     let decoder = Decoder::new64();
     let mut saved_instructions: Vec<Instruction<VisibleOperands>> = Vec::new();
     let mut offset: usize = 0;
 
     while offset < hook_len {
-        let instr_ptr = (target_address as usize).wrapping_add(offset) as *const u8;
+        let instr_ptr = (target_address as usize)
+            .checked_add(offset)
+            .with_context(|| {
+                format!("target {target_address:p} + offset {offset} overflows the address space")
+            })? as *const u8;
         let instr = unsafe { decode_one_instruction(&decoder, instr_ptr) }.with_context(|| {
             format!("failed to decode instruction at offset {offset} from {target_address:p}")
         })?;
         log::trace!("decoded instruction at offset {offset}: {instr}");
         offset += instr.length as usize;
+        let mnemonic = instr.mnemonic;
         saved_instructions.push(instr);
+
+        // If the last instruction terminates control flow and we still haven't covered
+        // enough bytes for the hook stub, the target function is too short to hook
+        // safely — continuing would decode bytes belonging to whatever is laid out
+        // after the function (padding, another symbol) and then overwrite them when
+        // the JMP stub is written.
+        if offset < hook_len && is_flow_terminator(mnemonic) {
+            anyhow::bail!(
+                "target function at {target_address:p} is too short to hook: hit {mnemonic:?} \
+                 after {offset} bytes but need at least {hook_len}. Inline hooking requires the \
+                 target's prologue to have at least {hook_len} bytes of non-terminating \
+                 instructions before any ret/jmp/ud2."
+            );
+        }
     }
 
     log::trace!("total prologue displaced: {offset} bytes");
@@ -105,10 +152,16 @@ fn generate_trampoline(
     let src = unsafe { slice::from_raw_parts(target_address, offset) };
     let mut src = src.to_vec();
 
-    // Append the jump back to the original function (past the hook)
-    src.append(&mut generate_abs_jmp(
-        (target_address as usize + offset) as *const u8,
-    ));
+    // Append the jump back to the original function (past the hook).
+    // checked_add guards the same usize-overflow case as the decode loop.
+    let return_address = (target_address as usize)
+        .checked_add(offset)
+        .with_context(|| {
+            format!(
+                "trampoline return address {target_address:p} + {offset} overflows the address space"
+            )
+        })? as *const u8;
+    src.append(&mut generate_abs_jmp(return_address));
 
     // Allocate executable memory for the trampoline and copy the bytes into it
     let trampoline_size = src.len();

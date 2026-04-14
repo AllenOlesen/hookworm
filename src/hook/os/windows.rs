@@ -110,8 +110,16 @@ pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
     let ok = unsafe { VirtualProtect(ptr.cast(), data.len(), PAGE_EXECUTE_READ, &mut old_flags) };
     if ok == 0 {
         let err = unsafe { GetLastError() };
-        unsafe {
-            VirtualFree(ptr.cast(), 0, MEM_RELEASE);
+        let free_ok = unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
+        if free_ok == 0 {
+            // Both calls failed. Log the leak with enough detail to investigate;
+            // the outer VirtualProtect error is what we propagate to the caller.
+            log::error!(
+                "alloc_executable: leaking {} bytes at {ptr:p} — VirtualFree cleanup \
+                 also failed (GetLastError {free_err}) after VirtualProtect failure",
+                data.len(),
+                free_err = unsafe { GetLastError() },
+            );
         }
         return Err(anyhow!(
             "VirtualProtect R|X downgrade failed for {} bytes at {ptr:p}: GetLastError {err}",

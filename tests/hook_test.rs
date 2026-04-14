@@ -282,6 +282,50 @@ fn test_disable_then_uninstall() {
 }
 
 // ---------------------------------------------------------------------------
+// TypedHook: typed original() accessor
+// ---------------------------------------------------------------------------
+
+use std::sync::OnceLock;
+
+type TypedTargetFn = extern "C" fn() -> u64;
+
+define_target!(test_target_typed_hook);
+
+static TYPED_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
+
+extern "C" fn typed_detour_adds_one_to_original() -> u64 {
+    // Call the original through the trampoline and add 1. This is the canonical
+    // "observe and modify" pattern that Option A unblocks.
+    let original = TYPED_HOOK.get().expect("TYPED_HOOK not set").original();
+    original() + 1
+}
+
+#[test]
+fn test_typed_hook_detour_can_call_original() {
+    assert_eq!(test_target_typed_hook(), ORIGINAL_RESULT);
+
+    let hook = unsafe {
+        hook::install_typed_hook(
+            "test_target_typed_hook",
+            test_target_typed_hook as TypedTargetFn,
+            typed_detour_adds_one_to_original as TypedTargetFn,
+        )
+    }
+    .expect("typed hook install failed");
+    TYPED_HOOK
+        .set(hook)
+        .map_err(|_| "TYPED_HOOK already set")
+        .unwrap();
+
+    // The detour should call the original (36) and add 1, yielding 37.
+    assert_eq!(
+        test_target_typed_hook(),
+        ORIGINAL_RESULT + 1,
+        "typed detour did not call original + 1"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Linux-only: symbol-resolution coverage
 // ---------------------------------------------------------------------------
 //

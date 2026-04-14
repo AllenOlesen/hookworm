@@ -19,13 +19,12 @@ pub fn page_size() -> anyhow::Result<usize> {
 /// Make the page(s) covering `address` through `address + len` writable.
 /// Returns the canonical original protection flags (R|X) so the caller can restore them.
 ///
-/// Code pages are always R|X in practice, so we assume that rather than querying
-/// the OS (which was previously Linux-only via /proc/self/maps and buggy across
-/// page boundaries).
+/// We assume code pages are R|X — the universal case for compiled code on every
+/// supported platform. JIT mappings already marked R|W|X would be silently downgraded
+/// to R|X on restore, since we don't query the actual prior permissions.
 ///
-/// @todo query actual page permissions portably (e.g. mach_vm_region on macOS) to
-///       handle edge cases like JIT code mapped R|W|X that would be downgraded to
-///       R|X on restore
+/// @todo query actual page permissions portably (e.g. mach_vm_region on macOS, parsing
+///       VMM region info on linux) to preserve R|W|X on JIT pages instead of downgrading
 ///
 /// # Safety
 /// `address` must be a valid pointer into executable code memory.
@@ -105,8 +104,16 @@ pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
     let ret = unsafe { libc::mprotect(mmapped_ptr.cast(), data.len(), PROT_READ | PROT_EXEC) };
     if ret != 0 {
         let err = errno().0;
-        unsafe {
-            libc::munmap(mmapped_ptr.cast(), data.len());
+        let munmap_ret = unsafe { libc::munmap(mmapped_ptr.cast(), data.len()) };
+        if munmap_ret != 0 {
+            // Both calls failed. Log the leak with enough detail to investigate;
+            // the outer mprotect error is what we propagate to the caller.
+            log::error!(
+                "alloc_executable: leaking {len} bytes at {mmapped_ptr:p} — \
+                 munmap cleanup also failed (errno {munmap_errno}) after mprotect failure",
+                len = data.len(),
+                munmap_errno = errno().0,
+            );
         }
         return Err(anyhow!(
             "mprotect R|X downgrade failed for {len} bytes at {mmapped_ptr:p}: errno {err}",

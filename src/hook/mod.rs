@@ -1,6 +1,7 @@
 mod arch;
 mod os;
 use anyhow::Context;
+use std::marker::PhantomData;
 use std::ptr::copy_nonoverlapping;
 
 /// RAII guard that makes a code region writable and restores its original permissions on drop.
@@ -85,12 +86,15 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> anyhow::Result<()
 /// | Platform | Target ABI       | Detour declaration                    |
 /// | -------- | ---------------- | ------------------------------------- |
 /// | Linux    | System V x86_64  | `extern "C"`                          |
-/// | Windows  | Microsoft x64    | `extern "system"` or `extern "win64"` |
+/// | Windows  | Microsoft x64    | `extern "system"` (preferred) or `extern "C"` |
 ///
 /// System V (Linux) passes the first six integer args in `RDI, RSI, RDX, RCX, R8, R9`.
 /// Microsoft x64 (Windows) uses `RCX, RDX, R8, R9` plus a 32-byte shadow space. On
-/// Windows, `extern "C"` resolves to MSVC's `__cdecl`, which is *not* what Win32 or
-/// the MSVC runtime use — always reach for `extern "system"` there.
+/// **x86_64 Windows specifically**, `extern "C"` and `extern "system"` both lower to
+/// Microsoft x64 — they're equivalent on this target. The `__cdecl` / `__stdcall`
+/// distinction only matters on 32-bit x86, which this library doesn't support. Use
+/// `extern "system"` when hooking Win32 APIs purely for clarity of intent and
+/// portability to potential future 32-bit support.
 ///
 /// # Symbol resolution scope
 ///
@@ -184,6 +188,30 @@ impl InlineHook {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Address of the patched function entry point.
+    pub fn target_address(&self) -> *const u8 {
+        self.target_address
+    }
+
+    /// Address the hook redirects execution to when active.
+    pub fn detour_address(&self) -> *const u8 {
+        self.detour_address
+    }
+
+    /// Address of the trampoline — executable memory holding the target's original
+    /// displaced instructions followed by a JMP back into the target past the hook.
+    /// Calling through this pointer invokes the original function's behavior,
+    /// bypassing the detour.
+    ///
+    /// Valid for as long as the hook is installed; dangling after [`Self::uninstall`]
+    /// or after the `InlineHook` is dropped.
+    ///
+    /// For a type-safe alternative that returns a proper function pointer,
+    /// use [`TypedHook`] and its `original()` accessor.
+    pub fn trampoline(&self) -> *const u8 {
+        self.trampoline_address
     }
 
     fn install(
@@ -355,7 +383,11 @@ fn write_code(dest: *mut u8, src: &[u8]) -> anyhow::Result<()> {
 }
 
 /// Resolve a symbol name to its address in the current process.
-/// @todo support noninline function hooking
+///
+/// Searches the main module only (`dlsym(RTLD_DEFAULT, ...)` on unix,
+/// `GetProcAddress(GetModuleHandleW(NULL), ...)` on Windows). For symbols in
+/// specific shared libraries / DLLs, resolve the address yourself and pass it
+/// to [`install_inline_hook_at`].
 pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
     let func_addr =
         os::resolve_symbol(func_name).context(format!("failed to resolve symbol '{func_name}'"))?;
@@ -384,8 +416,14 @@ pub unsafe fn install_inline_hook(
 /// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
 ///
 /// # Safety
-/// `target` must point to a valid function entry point with enough bytes to fit the
-/// hook stub plus the instruction decoding safety margin.
+/// `target` must point to a valid function entry point. The target must have at least
+/// **~14 bytes** of non-terminating instructions in its prologue — enough to fit the
+/// absolute-JMP stub. The engine refuses to install if it detects a `ret` / unconditional
+/// `jmp` / `ud2` before reaching that threshold, but cannot catch a function that ends
+/// without a terminator in its first 14 bytes (e.g. the stub's last instruction is cut
+/// short by the end of the mapped code). For functions known to be short, use a different
+/// hooking technique (GOT/IAT, trampoline at a larger landing pad) instead.
+///
 /// `detour` must point to a valid function with a compatible calling convention.
 /// It is never dereferenced during installation — an invalid address will only crash
 /// when the hooked function is called.
@@ -398,4 +436,162 @@ pub unsafe fn install_inline_hook_at(
     hook.install(target, detour)
         .context(format!("failed to install hook on {:}", hook.function_name))?;
     Ok(hook)
+}
+
+// -----------------------------------------------------------------------------
+// Typed hook wrapper
+// -----------------------------------------------------------------------------
+//
+// @todo ergonomic layer on top of TypedHook: a `static_detour!` macro that hides
+//       the `static OnceLock<TypedHook<...>>` boilerplate entirely. Expanded code
+//       would look like `retour-rs`'s static_detour! — users would write a
+//       closure body that calls `Hook.call(args)` to invoke the original, and
+//       the macro would generate the static plus a typed handle with
+//       .initialize/.enable/.disable/.call. Would still use a static under the
+//       hood (no way to avoid it without per-hook runtime codegen), just hide
+//       it from user code. Est. effort: ~half day for a single-arity version,
+//       ~1-2 days including variadic-style tuple arg support.
+
+/// Type-safe wrapper around [`InlineHook`] parameterized by the target's function
+/// pointer type `F`. Use when you want to call the original function from within
+/// a detour without hand-rolling `transmute`.
+///
+/// # Example
+///
+/// ```ignore
+/// use std::sync::OnceLock;
+/// use rusthook::hook::{TypedHook, install_typed_hook};
+///
+/// type FooFn = extern "C" fn(i32) -> i32;
+///
+/// static FOO_HOOK: OnceLock<TypedHook<FooFn>> = OnceLock::new();
+///
+/// extern "C" fn my_detour(x: i32) -> i32 {
+///     let original = FOO_HOOK.get().unwrap().original();
+///     original(x) + 1
+/// }
+///
+/// fn install() {
+///     let hook = unsafe { install_typed_hook("foo", real_foo, my_detour) }
+///         .expect("hook install failed");
+///     FOO_HOOK.set(hook).ok();
+/// }
+/// ```
+///
+/// The `OnceLock` (or another static) is still needed because detours are
+/// invoked via raw JMP with no closure environment. See the `@todo` above for
+/// a planned macro that hides this boilerplate.
+///
+/// All threading, overlap, and calling-convention constraints from
+/// [`InlineHook`] apply here too — this wrapper adds type safety, not additional
+/// guarantees.
+pub struct TypedHook<F: Copy> {
+    inner: InlineHook,
+    _sig: PhantomData<F>,
+}
+
+// TypedHook is Send + Sync under a narrow invariant: after install, the only
+// methods reachable through a shared reference are `original()` and the
+// getters, all of which are pure pointer reads. The mutating lifecycle methods
+// (`enable` / `disable` / `uninstall`) take `&mut self` and therefore cannot
+// race via a shared reference — the borrow checker rules out the "concurrent
+// enable() from thread A while thread B is in the detour" case at the type
+// level.
+//
+// Callers who bypass `&mut` (e.g. by pulling the hook out of a static for
+// reconfiguration) inherit the same threading contract as `InlineHook`: serialize
+// all hook operations and quiesce threads inside the target during changes. See
+// the "Threading" section of `InlineHook`'s rustdoc for the full picture.
+unsafe impl<F: Copy> Send for TypedHook<F> {}
+unsafe impl<F: Copy> Sync for TypedHook<F> {}
+
+impl<F: Copy> TypedHook<F> {
+    /// Return the trampoline as a typed function pointer. Calling it runs the
+    /// target's original displaced instructions and resumes the function past
+    /// the hook — i.e. invokes the pre-hook behavior from inside your detour.
+    ///
+    /// Valid as long as the hook is installed; dangling after `uninstall()`.
+    pub fn original(&self) -> F {
+        // Compile-time assert that F is pointer-sized (function pointers are on
+        // every target this library supports). If someone parameterizes
+        // TypedHook<SomeStruct>, this fails to build with a clear message
+        // instead of silently miscopying bytes.
+        const {
+            assert!(
+                size_of::<F>() == size_of::<*const u8>(),
+                "TypedHook<F>: F must be a pointer-sized function pointer type"
+            );
+        }
+
+        let tramp = self.inner.trampoline();
+        // Safety: `F` is pointer-sized (checked above) and the caller supplied
+        // a matching function pointer type at install time. transmute_copy
+        // only copies min(size_of::<F>, size_of::<*const u8>) bytes, which the
+        // assert above proves is the full value.
+        unsafe { std::mem::transmute_copy::<*const u8, F>(&tramp) }
+    }
+
+    /// See [`InlineHook::enable`].
+    pub fn enable(&mut self) -> anyhow::Result<()> {
+        self.inner.enable()
+    }
+
+    /// See [`InlineHook::disable`].
+    pub fn disable(&mut self) -> anyhow::Result<()> {
+        self.inner.disable()
+    }
+
+    /// See [`InlineHook::uninstall`].
+    pub fn uninstall(&mut self) -> anyhow::Result<()> {
+        self.inner.uninstall()
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.inner.is_installed()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.is_active()
+    }
+
+    pub fn function_name(&self) -> &str {
+        self.inner.function_name()
+    }
+
+    /// Escape hatch: access the underlying untyped [`InlineHook`].
+    pub fn as_inner(&self) -> &InlineHook {
+        &self.inner
+    }
+}
+
+/// Install a typed inline hook. `target` and `detour` must share the same
+/// function pointer type `F`, which the compiler enforces.
+///
+/// See [`install_inline_hook_at`] for the underlying safety contract.
+///
+/// # Safety
+/// Same as [`install_inline_hook_at`]: `target` must point to a valid function
+/// entry point with at least ~14 bytes of non-terminating prologue, and the
+/// detour's calling convention must match the target's.
+pub unsafe fn install_typed_hook<F: Copy>(
+    name: &str,
+    target: F,
+    detour: F,
+) -> anyhow::Result<TypedHook<F>> {
+    const {
+        assert!(
+            size_of::<F>() == size_of::<*const u8>(),
+            "install_typed_hook: F must be a pointer-sized function pointer type"
+        );
+    }
+
+    // Safety: F is pointer-sized (checked above); the caller contract requires
+    // F to be a function pointer, so these transmutes produce valid code addresses.
+    let target_ptr = unsafe { std::mem::transmute_copy::<F, *mut u8>(&target) };
+    let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
+    let inner = unsafe { install_inline_hook_at(name, target_ptr, detour_ptr) }?;
+    Ok(TypedHook {
+        inner,
+        _sig: PhantomData,
+    })
 }
