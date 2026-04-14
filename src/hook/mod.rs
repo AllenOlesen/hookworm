@@ -284,12 +284,17 @@ impl InlineHook {
         write_code(self.target_address, &original_bytes)
             .context("failed to write original bytes back to target")?;
 
-        // The target no longer jumps to the trampoline, so free it.
-        unsafe { os::free_executable(self.trampoline_address as *mut u8, self.trampoline_size) }
-            .context("failed to free trampoline memory")?;
-        self.trampoline_address = std::ptr::null();
-        self.trampoline_size = 0;
+        // Consume the trampoline fields *before* the free syscall. If `free_executable`
+        // fails, the OS mapping may or may not have actually been released — we can't
+        // tell. Treat the pointer as committed either way so Drop's fallback branch
+        // doesn't double-free
+        let trampoline_addr =
+            std::mem::replace(&mut self.trampoline_address, std::ptr::null()) as *mut u8;
+        let trampoline_size = std::mem::replace(&mut self.trampoline_size, 0);
         self.installed = false;
+
+        unsafe { os::free_executable(trampoline_addr, trampoline_size) }
+            .context("failed to free trampoline memory")?;
 
         Ok(())
     }
@@ -333,15 +338,19 @@ impl Drop for InlineHook {
 /// Uses a PermissionGuard to ensure the page is never left writable, even on panic or
 /// early return. The guard's Drop will restore permissions on a best-effort basis if
 /// the explicit restore fails.
+///
+/// A post-copy permission restore failure does **not** fail the call:
+/// `copy_nonoverlapping` is infallible, so by the time restore runs the write is
+/// already committed and the hook state is correct.
 fn write_code(dest: *mut u8, src: &[u8]) -> anyhow::Result<()> {
     validate_code_ptr(dest, src.len()).context("write_code target is invalid")?;
     let guard = unsafe { PermissionGuard::make_writable(dest, src.len()) }?;
     unsafe {
         copy_nonoverlapping(src.as_ptr(), dest, src.len());
     }
-    guard
-        .restore()
-        .context("failed to restore original permissions")?;
+    if let Err(e) = guard.restore() {
+        log::error!("write_code: post-write permission restore failed at {dest:p}: {e:?}");
+    }
     Ok(())
 }
 
