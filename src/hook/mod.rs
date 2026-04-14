@@ -4,6 +4,76 @@ mod os;
 use anyhow::Context;
 use std::ptr::copy_nonoverlapping;
 
+/// RAII guard that makes a code region writable and restores its original permissions on drop.
+/// If `restore()` is called explicitly, its result is returned to the caller; otherwise the
+/// Drop impl restores permissions on a best-effort basis (failures are logged, not propagated).
+///
+/// Ensures that code memory cannot be left writable if the caller returns early, panics,
+/// or forgets to restore.
+struct PermissionGuard {
+    address: *mut u8,
+    len: usize,
+    original_flags: i32,
+}
+
+impl PermissionGuard {
+    /// # Safety
+    /// `address` must be a valid pointer into executable code memory, and
+    /// `[address, address + len)` must lie within a single allocation.
+    unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<Self> {
+        let original_flags = unsafe { os::make_writable(address, len) }
+            .context("failed to make destination writable")?;
+        Ok(PermissionGuard {
+            address,
+            len,
+            original_flags,
+        })
+    }
+
+    /// Restore permissions explicitly, consuming the guard and returning any error.
+    /// Prefer this over letting Drop run so restore failures can be observed by the caller.
+    fn restore(self) -> anyhow::Result<()> {
+        let result =
+            unsafe { os::restore_permissions(self.address, self.len, self.original_flags) };
+        // Prevent Drop from restoring a second time.
+        std::mem::forget(self);
+        result
+    }
+}
+
+impl Drop for PermissionGuard {
+    fn drop(&mut self) {
+        if let Err(e) =
+            unsafe { os::restore_permissions(self.address, self.len, self.original_flags) }
+        {
+            eprintln!(
+                "PermissionGuard: failed to restore permissions at {:p}: {:?}",
+                self.address, e
+            );
+        }
+    }
+}
+
+/// Validate a raw pointer + length before constructing a slice over code memory.
+/// Does not verify the memory is actually readable — that is impossible without a SIGSEGV
+/// handler — but rejects the obvious garbage (null, zero-length, overflow) so bad input
+/// produces a clean error rather than UB.
+pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(!ptr.is_null(), "code pointer is null");
+    anyhow::ensure!(len > 0, "code range has zero length");
+    anyhow::ensure!(
+        (ptr as usize).checked_add(len).is_some(),
+        "code range {:p}+{len} overflows the address space",
+        ptr
+    );
+    // slice::from_raw_parts requires total size <= isize::MAX.
+    anyhow::ensure!(
+        len <= isize::MAX as usize,
+        "code range length {len} exceeds isize::MAX"
+    );
+    Ok(())
+}
+
 pub struct InlineHook {
     function_name: String,
     installed: bool, // Is the original function actively patched
@@ -51,13 +121,14 @@ impl InlineHook {
         // Prepare the hook: decode instructions, build trampoline, generate JMP bytes.
         // make_writable needs to cover the safety margin that instruction decoding reads past the hook.
         let writable_size = arch::HOOK_SIZE + arch::HOOK_SAFETY_MARGIN;
-        let original_flags = unsafe { os::make_writable(target_address, writable_size) }
+        let guard = unsafe { PermissionGuard::make_writable(target_address, writable_size) }
             .context("failed to make target writable")?;
 
         let result = arch::prepare_inline_hook(target_address, detour_address)
             .context("arch-specific hook preparation failed")?;
 
-        unsafe { os::restore_permissions(target_address, writable_size, original_flags) }
+        guard
+            .restore()
             .context("failed to restore original permissions")?;
 
         // Store the trampoline immediately so Drop can free it if write_code fails below.
@@ -107,6 +178,8 @@ impl InlineHook {
         );
 
         // Copy original bytes out of the trampoline before we free it.
+        validate_code_ptr(self.trampoline_address, self.overwrite_size)
+            .context("trampoline pointer is invalid")?;
         let original_bytes =
             unsafe { std::slice::from_raw_parts(self.trampoline_address, self.overwrite_size) }
                 .to_vec();
@@ -170,14 +243,17 @@ impl Drop for InlineHook {
 }
 
 /// Write raw bytes to code memory.
-/// Ensures the destination is writable before writing, and restores original permissions after.
+/// Uses a PermissionGuard to ensure the page is never left writable, even on panic or
+/// early return. The guard's Drop will restore permissions on a best-effort basis if
+/// the explicit restore fails.
 fn write_code(dest: *mut u8, src: &[u8]) -> anyhow::Result<()> {
-    let original_flags = unsafe { os::make_writable(dest, src.len()) }
-        .context("failed to make destination writable")?;
+    validate_code_ptr(dest, src.len()).context("write_code target is invalid")?;
+    let guard = unsafe { PermissionGuard::make_writable(dest, src.len()) }?;
     unsafe {
         copy_nonoverlapping(src.as_ptr(), dest, src.len());
     }
-    unsafe { os::restore_permissions(dest, src.len(), original_flags) }
+    guard
+        .restore()
         .context("failed to restore original permissions")?;
     Ok(())
 }

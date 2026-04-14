@@ -1,4 +1,5 @@
 use crate::hook::os;
+use crate::hook::validate_code_ptr;
 use anyhow::Context;
 use std::slice;
 use zydis::{Decoder, Instruction, VisibleOperands};
@@ -30,9 +31,12 @@ fn get_original_instructions(
     let decoder = Decoder::new64();
     let mut saved_instructions: Vec<Instruction<VisibleOperands>> = Vec::new();
     let mut offset: usize = 0;
+    let read_len = hook_len + HOOK_SAFETY_MARGIN;
+    validate_code_ptr(target_address, read_len)
+        .context("target address is invalid for instruction decoding")?;
     let bytes = unsafe {
         // Get the bytes that we will replace plus some margin
-        std::slice::from_raw_parts(target_address, hook_len + HOOK_SAFETY_MARGIN)
+        std::slice::from_raw_parts(target_address, read_len)
     };
     // Loop through the instructions until we have passed where the end of our hook will live
     while offset < hook_len {
@@ -69,6 +73,8 @@ fn generate_trampoline(
     }
 
     // Create a u8 vector from the original bytes that we can append the jmp back to
+    validate_code_ptr(target_address, offset)
+        .context("target address is invalid for trampoline copy")?;
     let src = unsafe { slice::from_raw_parts(target_address, offset) };
     let mut src = src.to_vec();
 
