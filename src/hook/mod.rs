@@ -147,7 +147,7 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> anyhow::Result<()
 /// may be executing the target at the moment of a patch, you can opt in with:
 ///
 /// ```ignore
-/// struct MyHook(rusthook::hook::InlineHook);
+/// struct MyHook(hookworm::hook::InlineHook);
 /// unsafe impl Send for MyHook {}
 /// ```
 ///
@@ -460,7 +460,7 @@ pub unsafe fn install_inline_hook_at(
 ///
 /// ```ignore
 /// use std::sync::OnceLock;
-/// use rusthook::hook::{TypedHook, install_typed_hook};
+/// use hookworm::hook::{TypedHook, install_typed_hook};
 ///
 /// type FooFn = extern "C" fn(i32) -> i32;
 ///

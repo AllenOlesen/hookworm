@@ -1,8 +1,13 @@
 [package]
-name = "rust-hook"
+name = "hookworm"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+description = "Runtime inline function hooking for x86_64 Linux and Windows"
+repository = "https://github.com/AllenOlesen/hookworm"
+readme = "README.md"
+keywords = ["hook", "detour", "inline-hook", "trampoline", "x86_64"]
+categories = ["development-tools::debugging", "no-std::no-alloc"]
 
 [dependencies]
 anyhow = "1.0.102"
@@ -25,4 +30,4 @@ windows-sys = { version = "0.61.2", features = [
 zydis = {version = "4.1.1", features =["encoder"]}
 
 [lib]
-name = "rusthook"
+name = "hookworm"

@@ -1,4 +1,4 @@
-use rusthook::hook;
+use hookworm::hook;
 
 // Each test uses its own target function — hooks mutate prologue bytes in memory,
 // so two tests sharing a target would step on each other's installs/uninstalls
