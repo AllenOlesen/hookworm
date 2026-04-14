@@ -1,4 +1,3 @@
-// @todo replace all println! usage with the log crate — a library should not write to stdout
 mod arch;
 mod os;
 use anyhow::Context;
@@ -46,9 +45,10 @@ impl Drop for PermissionGuard {
         if let Err(e) =
             unsafe { os::restore_permissions(self.address, self.len, self.original_flags) }
         {
-            eprintln!(
+            log::error!(
                 "PermissionGuard: failed to restore permissions at {:p}: {:?}",
-                self.address, e
+                self.address,
+                e
             );
         }
     }
@@ -183,7 +183,10 @@ impl InlineHook {
         // Write the JMP stub to the target
         write_code(target_address, &result.hook_bytes)
             .context("failed to write hook bytes to target")?;
-        println!("Successfully installed hook");
+        log::debug!(
+            "installed hook for '{}' at {target_address:p} -> {detour_address:p}",
+            self.function_name
+        );
 
         self.installed = true;
         self.active = true;
@@ -272,9 +275,10 @@ impl Drop for InlineHook {
         if self.installed
             && let Err(e) = self.uninstall()
         {
-            eprintln!(
+            log::error!(
                 "failed to uninstall hook '{}' during drop: {:?}",
-                self.function_name, e
+                self.function_name,
+                e
             );
         }
 
@@ -285,9 +289,10 @@ impl Drop for InlineHook {
                 if let Err(e) =
                     os::free_executable(self.trampoline_address as *mut u8, self.trampoline_size)
                 {
-                    eprintln!(
+                    log::error!(
                         "failed to free trampoline for '{}': {:?}",
-                        self.function_name, e
+                        self.function_name,
+                        e
                     );
                 }
             }
@@ -318,7 +323,7 @@ fn write_code(dest: *mut u8, src: &[u8]) -> anyhow::Result<()> {
 pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
     let func_addr =
         os::resolve_symbol(func_name).context(format!("failed to resolve symbol '{func_name}'"))?;
-    println!("Resolved {func_name:} @ {func_addr:?}");
+    log::debug!("resolved symbol '{func_name}' @ {func_addr:p}");
     Ok(func_addr)
 }
 

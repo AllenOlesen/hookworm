@@ -75,12 +75,12 @@ fn get_original_instructions(
         let instr = unsafe { decode_one_instruction(&decoder, instr_ptr) }.with_context(|| {
             format!("failed to decode instruction at offset {offset} from {target_address:p}")
         })?;
-        println!("Instruction found: {instr:}");
+        log::trace!("decoded instruction at offset {offset}: {instr}");
         offset += instr.length as usize;
         saved_instructions.push(instr);
     }
 
-    println!("Offset to jump back to: {offset:}");
+    log::trace!("total prologue displaced: {offset} bytes");
     Ok((saved_instructions, offset))
 }
 
@@ -145,7 +145,7 @@ pub fn prepare_inline_hook(
         generate_trampoline(target_address, orig_instructions, offset)
             .context("failed to create trampoline")?;
 
-    println!("Trampoline placed @ {trampoline_address:#?} with size {overwrite_size:#}");
+    log::debug!("trampoline placed @ {trampoline_address:p} (overwrite_size={overwrite_size})");
 
     Ok(HookPrepareResult {
         trampoline_address,
