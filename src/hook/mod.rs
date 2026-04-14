@@ -60,19 +60,20 @@ impl InlineHook {
         unsafe { os::restore_permissions(target_address, writable_size, original_flags) }
             .context("failed to restore original permissions")?;
 
-        // Write the JMP stub to the target
-        write_code(target_address, &result.hook_bytes)
-            .context("failed to write hook bytes to target")?;
-        println!("Successfully installed hook");
-
-        // Update the struct to show the installed & active status
-        self.installed = true;
-        self.active = true;
+        // Store the trampoline immediately so Drop can free it if write_code fails below.
         self.target_address = target_address;
         self.detour_address = detour_address;
         self.trampoline_address = result.trampoline_address;
         self.trampoline_size = result.trampoline_size;
         self.overwrite_size = result.overwrite_size;
+
+        // Write the JMP stub to the target
+        write_code(target_address, &result.hook_bytes)
+            .context("failed to write hook bytes to target")?;
+        println!("Successfully installed hook");
+
+        self.installed = true;
+        self.active = true;
         Ok(())
     }
 
@@ -105,24 +106,52 @@ impl InlineHook {
             "Cannot uninstall a hook that is not installed"
         );
 
+        // Copy original bytes out of the trampoline before we free it.
         let original_bytes =
-            unsafe { std::slice::from_raw_parts(self.trampoline_address, self.overwrite_size) };
-        write_code(self.target_address, original_bytes)
+            unsafe { std::slice::from_raw_parts(self.trampoline_address, self.overwrite_size) }
+                .to_vec();
+
+        // Try to disable first so the target jumps to the trampoline (canonical execution).
+        // This is best-effort — if it fails, we still attempt the full restore below.
+        // Either write will target the same address with the same permissions, so if
+        // disable fails the restore will likely fail too, but we lose nothing by trying.
+        if self.active {
+            let _ = self.disable();
+        }
+
+        // Restore the original prologue. If this fails, the hook stays in disabled state
+        // (target -> trampoline -> original code) which is safe — the trampoline is kept
+        // alive so the program continues to work correctly. If disable also failed above,
+        // the target still points at the detour, which is at least a valid function.
+        write_code(self.target_address, &original_bytes)
             .context("failed to write original bytes back to target")?;
 
+        // The target no longer jumps to the trampoline, so free it.
         unsafe { os::free_executable(self.trampoline_address as *mut u8, self.trampoline_size) }
             .context("failed to free trampoline memory")?;
-
         self.trampoline_address = std::ptr::null();
         self.trampoline_size = 0;
-        self.active = false;
         self.installed = false;
+
         Ok(())
     }
 }
 
 impl Drop for InlineHook {
     fn drop(&mut self) {
+        // Restore original bytes if the hook is still installed, so the target doesn't
+        // jump to the trampoline after we free it.
+        if self.installed
+            && let Err(e) = self.uninstall()
+        {
+            eprintln!(
+                "failed to uninstall hook '{}' during drop: {:?}",
+                self.function_name, e
+            );
+        }
+
+        // Free the trampoline if it wasn't already freed by uninstall (e.g. if the hook
+        // was never fully installed but the trampoline was allocated).
         if !self.trampoline_address.is_null() && self.trampoline_size > 0 {
             unsafe {
                 if let Err(e) =
@@ -134,6 +163,8 @@ impl Drop for InlineHook {
                     );
                 }
             }
+            self.trampoline_address = std::ptr::null();
+            self.trampoline_size = 0;
         }
     }
 }

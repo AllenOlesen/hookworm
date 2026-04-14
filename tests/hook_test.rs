@@ -27,6 +27,13 @@ define_target!(test_target_disable);
 define_target!(test_target_disable_twice);
 define_target!(test_target_enable);
 define_target!(test_target_enable_uninstalled);
+define_target!(test_target_uninstall_restores);
+define_target!(test_target_uninstall_reinstall);
+define_target!(test_target_uninstall_reinstall2);
+define_target!(test_target_double_install);
+define_target!(test_target_uninstall_twice);
+define_target!(test_target_drop_without_uninstall);
+define_target!(test_target_disable_then_uninstall);
 
 const ORIGINAL_RESULT: u64 = 36; // 1+2+3+4+5+6+7+8
 const HOOKED_RESULT: u64 = 0xDEAD;
@@ -122,5 +129,187 @@ fn test_enable_without_disable_returns_error() {
     assert!(
         result.is_err(),
         "enable on already-active hook should return an error"
+    );
+}
+
+#[test]
+fn test_uninstall_restores_original() {
+    assert_eq!(test_target_uninstall_restores(), ORIGINAL_RESULT);
+
+    let mut hook = unsafe {
+        hook::install_inline_hook(
+            "test_target_uninstall_restores",
+            test_destination as *const u8,
+        )
+    }
+    .expect("failed to install hook");
+
+    assert_eq!(
+        test_target_uninstall_restores(),
+        HOOKED_RESULT,
+        "hook was not called after install"
+    );
+
+    hook.uninstall().expect("failed to uninstall hook");
+
+    assert!(
+        !hook.is_installed(),
+        "hook should not be installed after uninstall"
+    );
+    assert!(
+        !hook.is_active(),
+        "hook should not be active after uninstall"
+    );
+
+    assert_eq!(
+        test_target_uninstall_restores(),
+        ORIGINAL_RESULT,
+        "original function was not restored after uninstall"
+    );
+}
+
+#[test]
+fn test_uninstall_then_reinstall() {
+    // Install and uninstall on the first target
+    let mut hook1 = unsafe {
+        hook::install_inline_hook(
+            "test_target_uninstall_reinstall",
+            test_destination as *const u8,
+        )
+    }
+    .expect("failed to install first hook");
+
+    assert_eq!(
+        test_target_uninstall_reinstall(),
+        HOOKED_RESULT,
+        "first hook was not called"
+    );
+
+    hook1.uninstall().expect("failed to uninstall first hook");
+
+    assert_eq!(
+        test_target_uninstall_reinstall(),
+        ORIGINAL_RESULT,
+        "original was not restored after first uninstall"
+    );
+
+    // Install a new hook on a different target to verify the library works after an uninstall cycle
+    let _hook2 = unsafe {
+        hook::install_inline_hook(
+            "test_target_uninstall_reinstall2",
+            test_destination as *const u8,
+        )
+    }
+    .expect("failed to install second hook after uninstall cycle");
+
+    assert_eq!(
+        test_target_uninstall_reinstall2(),
+        HOOKED_RESULT,
+        "second hook was not called after reinstall"
+    );
+}
+
+#[test]
+fn test_double_install_returns_error() {
+    let _hook1 = unsafe {
+        hook::install_inline_hook("test_target_double_install", test_destination as *const u8)
+    }
+    .expect("failed to install first hook");
+
+    assert_eq!(
+        test_target_double_install(),
+        HOOKED_RESULT,
+        "first hook was not called"
+    );
+
+    // Second install on the same symbol should error — the prologue is already patched
+    let result = unsafe {
+        hook::install_inline_hook("test_target_double_install", test_destination as *const u8)
+    };
+    assert!(
+        result.is_err(),
+        "second install on the same symbol should return an error"
+    );
+}
+
+#[test]
+fn test_uninstall_twice_returns_error() {
+    let mut hook = unsafe {
+        hook::install_inline_hook("test_target_uninstall_twice", test_destination as *const u8)
+    }
+    .expect("failed to install hook");
+
+    hook.uninstall().expect("first uninstall should succeed");
+    let result = hook.uninstall();
+    assert!(result.is_err(), "second uninstall should return an error");
+}
+
+#[test]
+fn test_hook_dropped_without_uninstall() {
+    // Install a hook and then drop it without calling uninstall.
+    // The Drop impl should free the trampoline without crashing.
+    {
+        let _hook = unsafe {
+            hook::install_inline_hook(
+                "test_target_drop_without_uninstall",
+                test_destination as *const u8,
+            )
+        }
+        .expect("failed to install hook");
+
+        assert_eq!(
+            test_target_drop_without_uninstall(),
+            HOOKED_RESULT,
+            "hook was not called"
+        );
+        // _hook is dropped here
+    }
+
+    // The trampoline should have been freed by Drop.
+    // We can't easily verify the memory was freed, but we can verify no crash occurred.
+    // Note: the function prologue is still patched (Drop only frees the trampoline,
+    // it does not restore original bytes), so we do not call the target again.
+}
+
+#[test]
+fn test_disable_then_uninstall() {
+    let mut hook = unsafe {
+        hook::install_inline_hook(
+            "test_target_disable_then_uninstall",
+            test_destination as *const u8,
+        )
+    }
+    .expect("failed to install hook");
+
+    assert_eq!(
+        test_target_disable_then_uninstall(),
+        HOOKED_RESULT,
+        "hook was not called"
+    );
+
+    hook.disable().expect("failed to disable hook");
+
+    assert_eq!(
+        test_target_disable_then_uninstall(),
+        ORIGINAL_RESULT,
+        "original was not called after disable"
+    );
+
+    hook.uninstall()
+        .expect("failed to uninstall from disabled state");
+
+    assert!(
+        !hook.is_installed(),
+        "hook should not be installed after uninstall"
+    );
+    assert!(
+        !hook.is_active(),
+        "hook should not be active after uninstall"
+    );
+
+    assert_eq!(
+        test_target_disable_then_uninstall(),
+        ORIGINAL_RESULT,
+        "original was not restored after uninstall from disabled state"
     );
 }
