@@ -13,11 +13,17 @@ mod common;
 #[cfg(unix)]
 mod unix;
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows;
+
+#[cfg(not(any(unix, windows)))]
 mod unsupported;
 
 #[cfg(unix)]
 pub use unix::*;
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub use windows::*;
+
+#[cfg(not(any(unix, windows)))]
 pub use unsupported::*;

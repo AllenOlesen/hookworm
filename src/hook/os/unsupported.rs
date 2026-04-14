@@ -1,1 +1,1 @@
-compile_error!("rust-hook requires a supported OS (currently unix only)");
+compile_error!("rust-hook requires a supported OS (unix or windows)");
