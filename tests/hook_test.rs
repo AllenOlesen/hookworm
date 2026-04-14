@@ -1,13 +1,14 @@
 use rusthook::hook;
 
-// Each test needs its own target function since hooking mutates the function's code in memory.
-// Uses only stack-local operations to avoid RIP-relative instructions in the prologue.
-// #[inline(never)] prevents the compiler from optimizing away the call.
+// Each test uses its own target function — hooks mutate prologue bytes in memory,
+// so two tests sharing a target would step on each other's installs/uninstalls
+// (especially across panic-unwinds). #[inline(never)] keeps the body from being
+// inlined away; the function is referenced by raw address only, so no
+// #[no_mangle] / -rdynamic is needed for the cross-platform tests.
 
 macro_rules! define_target {
     ($name:ident) => {
         #[inline(never)]
-        #[unsafe(no_mangle)]
         pub extern "C" fn $name() -> u64 {
             let mut x: u64 = 1;
             x += 2;
@@ -19,6 +20,21 @@ macro_rules! define_target {
             x += 8;
             x
         }
+    };
+}
+
+/// Install a hook on `$target` that redirects to `test_destination`, looked up by raw
+/// address (no symbol resolution). Works on every platform the library supports.
+macro_rules! install {
+    ($target:ident) => {
+        unsafe {
+            hook::install_inline_hook_at(
+                stringify!($target),
+                $target as *mut u8,
+                test_destination as *const u8,
+            )
+        }
+        .expect("failed to install hook")
     };
 }
 
@@ -39,7 +55,6 @@ const ORIGINAL_RESULT: u64 = 36; // 1+2+3+4+5+6+7+8
 const HOOKED_RESULT: u64 = 0xDEAD;
 
 #[inline(never)]
-#[unsafe(no_mangle)]
 pub extern "C" fn test_destination() -> u64 {
     0xDEAD
 }
@@ -48,9 +63,7 @@ pub extern "C" fn test_destination() -> u64 {
 fn test_install_and_call() {
     assert_eq!(test_target_install(), ORIGINAL_RESULT);
 
-    let _hook =
-        unsafe { hook::install_inline_hook("test_target_install", test_destination as *const u8) }
-            .expect("failed to install hook");
+    let _hook = install!(test_target_install);
 
     assert_eq!(
         test_target_install(),
@@ -61,9 +74,7 @@ fn test_install_and_call() {
 
 #[test]
 fn test_disable_resumes_original() {
-    let mut hook =
-        unsafe { hook::install_inline_hook("test_target_disable", test_destination as *const u8) }
-            .expect("failed to install hook");
+    let mut hook = install!(test_target_disable);
 
     assert_eq!(test_target_disable(), HOOKED_RESULT, "hook was not called");
 
@@ -78,10 +89,7 @@ fn test_disable_resumes_original() {
 
 #[test]
 fn test_disable_twice_returns_error() {
-    let mut hook = unsafe {
-        hook::install_inline_hook("test_target_disable_twice", test_destination as *const u8)
-    }
-    .expect("failed to install hook");
+    let mut hook = install!(test_target_disable_twice);
 
     hook.disable().expect("first disable should succeed");
     let result = hook.disable();
@@ -90,9 +98,7 @@ fn test_disable_twice_returns_error() {
 
 #[test]
 fn test_enable_after_disable() {
-    let mut hook =
-        unsafe { hook::install_inline_hook("test_target_enable", test_destination as *const u8) }
-            .expect("failed to install hook");
+    let mut hook = install!(test_target_enable);
 
     // Hook is active — should detour
     assert_eq!(test_target_enable(), HOOKED_RESULT, "hook was not called");
@@ -116,13 +122,7 @@ fn test_enable_after_disable() {
 
 #[test]
 fn test_enable_without_disable_returns_error() {
-    let mut hook = unsafe {
-        hook::install_inline_hook(
-            "test_target_enable_uninstalled",
-            test_destination as *const u8,
-        )
-    }
-    .expect("failed to install hook");
+    let mut hook = install!(test_target_enable_uninstalled);
 
     // Hook starts active — enabling again should fail
     let result = hook.enable();
@@ -136,13 +136,7 @@ fn test_enable_without_disable_returns_error() {
 fn test_uninstall_restores_original() {
     assert_eq!(test_target_uninstall_restores(), ORIGINAL_RESULT);
 
-    let mut hook = unsafe {
-        hook::install_inline_hook(
-            "test_target_uninstall_restores",
-            test_destination as *const u8,
-        )
-    }
-    .expect("failed to install hook");
+    let mut hook = install!(test_target_uninstall_restores);
 
     assert_eq!(
         test_target_uninstall_restores(),
@@ -170,14 +164,7 @@ fn test_uninstall_restores_original() {
 
 #[test]
 fn test_uninstall_then_reinstall() {
-    // Install and uninstall on the first target
-    let mut hook1 = unsafe {
-        hook::install_inline_hook(
-            "test_target_uninstall_reinstall",
-            test_destination as *const u8,
-        )
-    }
-    .expect("failed to install first hook");
+    let mut hook1 = install!(test_target_uninstall_reinstall);
 
     assert_eq!(
         test_target_uninstall_reinstall(),
@@ -194,13 +181,7 @@ fn test_uninstall_then_reinstall() {
     );
 
     // Install a new hook on a different target to verify the library works after an uninstall cycle
-    let _hook2 = unsafe {
-        hook::install_inline_hook(
-            "test_target_uninstall_reinstall2",
-            test_destination as *const u8,
-        )
-    }
-    .expect("failed to install second hook after uninstall cycle");
+    let _hook2 = install!(test_target_uninstall_reinstall2);
 
     assert_eq!(
         test_target_uninstall_reinstall2(),
@@ -211,10 +192,7 @@ fn test_uninstall_then_reinstall() {
 
 #[test]
 fn test_double_install_returns_error() {
-    let _hook1 = unsafe {
-        hook::install_inline_hook("test_target_double_install", test_destination as *const u8)
-    }
-    .expect("failed to install first hook");
+    let _hook1 = install!(test_target_double_install);
 
     assert_eq!(
         test_target_double_install(),
@@ -222,22 +200,23 @@ fn test_double_install_returns_error() {
         "first hook was not called"
     );
 
-    // Second install on the same symbol should error — the prologue is already patched
+    // Second install on the same target should error — the prologue is already patched
     let result = unsafe {
-        hook::install_inline_hook("test_target_double_install", test_destination as *const u8)
+        hook::install_inline_hook_at(
+            "test_target_double_install",
+            test_target_double_install as *mut u8,
+            test_destination as *const u8,
+        )
     };
     assert!(
         result.is_err(),
-        "second install on the same symbol should return an error"
+        "second install on the same target should return an error"
     );
 }
 
 #[test]
 fn test_uninstall_twice_returns_error() {
-    let mut hook = unsafe {
-        hook::install_inline_hook("test_target_uninstall_twice", test_destination as *const u8)
-    }
-    .expect("failed to install hook");
+    let mut hook = install!(test_target_uninstall_twice);
 
     hook.uninstall().expect("first uninstall should succeed");
     let result = hook.uninstall();
@@ -249,13 +228,7 @@ fn test_hook_dropped_without_uninstall() {
     // Install a hook and then drop it without calling uninstall.
     // The Drop impl should free the trampoline without crashing.
     {
-        let _hook = unsafe {
-            hook::install_inline_hook(
-                "test_target_drop_without_uninstall",
-                test_destination as *const u8,
-            )
-        }
-        .expect("failed to install hook");
+        let _hook = install!(test_target_drop_without_uninstall);
 
         assert_eq!(
             test_target_drop_without_uninstall(),
@@ -273,13 +246,7 @@ fn test_hook_dropped_without_uninstall() {
 
 #[test]
 fn test_disable_then_uninstall() {
-    let mut hook = unsafe {
-        hook::install_inline_hook(
-            "test_target_disable_then_uninstall",
-            test_destination as *const u8,
-        )
-    }
-    .expect("failed to install hook");
+    let mut hook = install!(test_target_disable_then_uninstall);
 
     assert_eq!(
         test_target_disable_then_uninstall(),
@@ -311,5 +278,59 @@ fn test_disable_then_uninstall() {
         test_target_disable_then_uninstall(),
         ORIGINAL_RESULT,
         "original was not restored after uninstall from disabled state"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Linux-only: symbol-resolution coverage
+// ---------------------------------------------------------------------------
+//
+// Windows test binaries do not export Rust symbols by default, and forcing
+// exports requires a .def file or per-symbol /EXPORT linker args — too much
+// ceremony for the small payoff of testing dlsym vs GetProcAddress equivalents.
+// On Linux, -rdynamic (configured in .cargo/config.toml) makes the `pub
+// extern "C"` symbol below reachable via dlsym, so we keep two tests there
+// that exercise the symbol-resolution path end-to-end. Dropping these would
+// leave `resolve_symbol` and the name-based `install_inline_hook` untested.
+
+#[cfg(target_os = "linux")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn test_target_resolve_symbol() -> u64 {
+    let mut x: u64 = 1;
+    x += 2;
+    x += 3;
+    x += 4;
+    x += 5;
+    x += 6;
+    x += 7;
+    x += 8;
+    x
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_resolve_symbol_returns_correct_address() {
+    let resolved =
+        hook::resolve_symbol("test_target_resolve_symbol").expect("failed to resolve symbol");
+    assert_eq!(
+        resolved, test_target_resolve_symbol as *mut u8,
+        "resolved address did not match the function pointer"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_install_inline_hook_by_name() {
+    // End-to-end: name resolution → install → detour fires.
+    let _hook = unsafe {
+        hook::install_inline_hook("test_target_resolve_symbol", test_destination as *const u8)
+    }
+    .expect("failed to install via symbol name");
+
+    assert_eq!(
+        test_target_resolve_symbol(),
+        HOOKED_RESULT,
+        "name-resolved hook destination was not called"
     );
 }
