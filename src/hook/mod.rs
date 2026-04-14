@@ -1,6 +1,7 @@
 mod arch;
 mod os;
 use anyhow::Context;
+use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::copy_nonoverlapping;
 
@@ -328,6 +329,21 @@ impl InlineHook {
     }
 }
 
+impl fmt::Debug for InlineHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InlineHook")
+            .field("function_name", &self.function_name)
+            .field("installed", &self.installed)
+            .field("active", &self.active)
+            .field("target_address", &self.target_address)
+            .field("detour_address", &self.detour_address)
+            .field("trampoline_address", &self.trampoline_address)
+            .field("overwrite_size", &self.overwrite_size)
+            .field("trampoline_size", &self.trampoline_size)
+            .finish()
+    }
+}
+
 impl Drop for InlineHook {
     fn drop(&mut self) {
         // Restore original bytes if the hook is still installed, so the target doesn't
@@ -485,7 +501,11 @@ pub unsafe fn install_inline_hook_at(
 /// All threading, overlap, and calling-convention constraints from
 /// [`InlineHook`] apply here too — this wrapper adds type safety, not additional
 /// guarantees.
-pub struct TypedHook<F: Copy> {
+// Per C-STRUCT-BOUNDS: keep the struct definition bound-free. `PhantomData<F>`
+// compiles for any F, and the `F: Copy` constraint only matters inside methods
+// that transmute F to/from a raw pointer. Putting it on the struct would force
+// callers to restate the bound in `impl` blocks for no benefit.
+pub struct TypedHook<F> {
     inner: InlineHook,
     _sig: PhantomData<F>,
 }
@@ -496,14 +516,24 @@ pub struct TypedHook<F: Copy> {
 // (`enable` / `disable` / `uninstall`) take `&mut self` and therefore cannot
 // race via a shared reference — the borrow checker rules out the "concurrent
 // enable() from thread A while thread B is in the detour" case at the type
-// level.
+// level. The bound on F doesn't change the safety proof (F is in PhantomData,
+// no F-values are stored), so we impl for all F.
 //
 // Callers who bypass `&mut` (e.g. by pulling the hook out of a static for
 // reconfiguration) inherit the same threading contract as `InlineHook`: serialize
 // all hook operations and quiesce threads inside the target during changes. See
 // the "Threading" section of `InlineHook`'s rustdoc for the full picture.
-unsafe impl<F: Copy> Send for TypedHook<F> {}
-unsafe impl<F: Copy> Sync for TypedHook<F> {}
+unsafe impl<F> Send for TypedHook<F> {}
+unsafe impl<F> Sync for TypedHook<F> {}
+
+impl<F> fmt::Debug for TypedHook<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypedHook")
+            .field("signature", &std::any::type_name::<F>())
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
 
 impl<F: Copy> TypedHook<F> {
     /// Return the trampoline as a typed function pointer. Calling it runs the

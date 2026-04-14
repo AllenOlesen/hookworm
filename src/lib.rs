@@ -1,1 +1,85 @@
+//! Runtime inline function hooking for x86_64 Linux and Windows.
+//!
+//! `hookworm` patches a function's prologue with a 14-byte absolute JMP that
+//! redirects execution to a detour of your choosing. The target's displaced
+//! instructions are copied to a trampoline you can call to invoke the
+//! original behavior, so detours can observe-and-forward as well as replace.
+//!
+//! ## Quick start
+//!
+//! Install a hook, call through the original via a typed wrapper, clean up on
+//! drop:
+//!
+//! ```ignore
+//! use hookworm::hook::{TypedHook, install_typed_hook};
+//! use std::sync::OnceLock;
+//!
+//! type ComputeFn = extern "C" fn(i32) -> i32;
+//! static COMPUTE_HOOK: OnceLock<TypedHook<ComputeFn>> = OnceLock::new();
+//!
+//! #[inline(never)]
+//! extern "C" fn compute(x: i32) -> i32 { x * 2 }
+//!
+//! extern "C" fn detour(x: i32) -> i32 {
+//!     let original = COMPUTE_HOOK.get().unwrap().original();
+//!     original(x) + 1    // observe-and-forward pattern
+//! }
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! let hook = unsafe {
+//!     install_typed_hook("compute", compute as ComputeFn, detour as ComputeFn)
+//! }?;
+//! COMPUTE_HOOK.set(hook).ok();
+//! assert_eq!(compute(21), 43); // 21 * 2 + 1
+//! # Ok(()) }
+//! ```
+//!
+//! For raw-pointer installation and symbol-name resolution, see
+//! [`hook::install_inline_hook_at`] and [`hook::install_inline_hook`].
+//!
+//! ## Key types
+//!
+//! - [`hook::InlineHook`] — raw hook handle; owns the patched target and trampoline.
+//! - [`hook::TypedHook`] — type-safe wrapper that returns the trampoline as a
+//!   typed function pointer via [`TypedHook::original`](hook::TypedHook::original).
+//!
+//! ## Supported platforms
+//!
+//! | Architecture | OS      | Status      |
+//! | ------------ | ------- | ----------- |
+//! | x86_64       | Linux   | Supported   |
+//! | x86_64       | Windows | Supported   |
+//! | Other        | Other   | Unsupported |
+//!
+//! ## Constraints
+//!
+//! Inline hooking is fundamentally thread-hostile and has several inherent
+//! limitations the library does not try to paper over:
+//!
+//! - **Single-threaded install / uninstall.** Patching is a non-atomic
+//!   ~14-byte write; a thread executing the target mid-patch can observe a
+//!   half-written JMP. Quiesce workers, or install during startup before
+//!   spawning them.
+//! - **Target prologue ≥ ~14 bytes** of non-terminating instructions. Leaf
+//!   functions shorter than the JMP stub are detected and rejected.
+//! - **No RIP-relative instructions** in the displaced prologue. Typical
+//!   compiler-emitted prologues don't use them; tail-call functions do and
+//!   will be rejected.
+//!
+//! See [`hook::InlineHook`]'s rustdoc for the complete constraints
+//! list and the threading safety contract.
+//!
+//! ## Error handling
+//!
+//! All fallible operations return [`anyhow::Result`]. Errors chain with
+//! `.context()` so the full failure path is visible in the formatted message.
+//!
+//! ## Logging
+//!
+//! The library uses the [`log`] crate. It never initializes a logger itself —
+//! downstream consumers wire one up (e.g. `env_logger`, `tracing-log`). At
+//! `trace` level you get per-instruction decode output; at `debug`, hook
+//! install/uninstall/trampoline-allocation events; at `error`, unrecoverable
+//! failures inside `Drop` impls.
+
 pub mod hook;
