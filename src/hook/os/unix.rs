@@ -2,8 +2,17 @@ use anyhow::{Context, anyhow};
 use errno::errno;
 use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
 
-pub fn page_size() -> usize {
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+pub fn page_size() -> anyhow::Result<usize> {
+    // sysconf returns -1 (as c_long) on failure, setting errno. Check before casting,
+    // since `-1 as usize` would become usize::MAX and silently break all alignment math.
+    let ret = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if ret <= 0 {
+        return Err(anyhow!(
+            "sysconf(_SC_PAGESIZE) failed: returned {ret}, errno {}",
+            errno().0
+        ));
+    }
+    Ok(ret as usize)
 }
 
 /// Make the page(s) covering `address` through `address + len` writable.
@@ -22,7 +31,7 @@ pub fn page_size() -> usize {
 pub unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<i32> {
     let original_flags = PROT_READ | PROT_EXEC;
 
-    let page_len = page_size();
+    let page_len = page_size().context("failed to query system page size")?;
     let start = address as usize;
     let end = start + len;
 
@@ -68,7 +77,7 @@ pub unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<i32>
 /// # Safety
 /// `address` must be a valid pointer.
 pub unsafe fn restore_permissions(address: *mut u8, len: usize, flags: i32) -> anyhow::Result<()> {
-    let page_len = page_size();
+    let page_len = page_size().context("failed to query system page size")?;
     let start = address as usize;
     let end = start + len;
 
