@@ -76,6 +76,33 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> anyhow::Result<()
 
 /// Handle to a single installed inline hook.
 ///
+/// # Detour calling convention (platform-dependent)
+///
+/// The engine patches bytes — it doesn't know or care what ABI the target uses. The
+/// *detour* does: it must match the target's calling convention, otherwise you get
+/// silent stack corruption rather than a crash.
+///
+/// | Platform | Target ABI       | Detour declaration                    |
+/// | -------- | ---------------- | ------------------------------------- |
+/// | Linux    | System V x86_64  | `extern "C"`                          |
+/// | Windows  | Microsoft x64    | `extern "system"` or `extern "win64"` |
+///
+/// System V (Linux) passes the first six integer args in `RDI, RSI, RDX, RCX, R8, R9`.
+/// Microsoft x64 (Windows) uses `RCX, RDX, R8, R9` plus a 32-byte shadow space. On
+/// Windows, `extern "C"` resolves to MSVC's `__cdecl`, which is *not* what Win32 or
+/// the MSVC runtime use — always reach for `extern "system"` there.
+///
+/// # Symbol resolution scope
+///
+/// [`install_inline_hook`] and [`resolve_symbol`] look up names in the main module
+/// only:
+/// - Linux: `dlsym(RTLD_DEFAULT, name)`
+/// - Windows: `GetProcAddress(GetModuleHandleW(NULL), name)`
+///
+/// To hook a symbol in a specific shared library / DLL, resolve the address yourself
+/// (`dlopen` + `dlsym`, or `LoadLibrary` + `GetProcAddress`) and pass it to
+/// [`install_inline_hook_at`].
+///
 /// # Unsupported use cases
 ///
 /// These are inherent to inline hooking, not library bugs. The caller is responsible
