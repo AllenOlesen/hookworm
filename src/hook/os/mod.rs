@@ -8,6 +8,8 @@
 //       default-features=false, and verifying zydis no_std compatibility. Enables use in
 //       kernel modules or injected code without libc.
 
+mod common;
+
 #[cfg(unix)]
 mod unix;
 

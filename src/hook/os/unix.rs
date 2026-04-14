@@ -1,3 +1,4 @@
+use super::common::page_aligned_range;
 use anyhow::{Context, anyhow};
 use errno::errno;
 use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
@@ -15,27 +16,6 @@ pub fn page_size() -> anyhow::Result<usize> {
     Ok(ret as usize)
 }
 
-/// Compute the page-aligned range covering `[address, address + len)`.
-/// Returns `(first_page_start, total_length)` suitable for a single mprotect call.
-fn page_aligned_range(address: *mut u8, len: usize) -> anyhow::Result<(*mut u8, usize)> {
-    anyhow::ensure!(len > 0, "page_aligned_range requires len > 0");
-
-    let page_len = page_size().context("failed to query system page size")?;
-    let start = address as usize;
-    let end = start
-        .checked_add(len)
-        .context("address range overflows while computing page bounds")?;
-
-    let mask = !(page_len - 1);
-    let first_page = start & mask;
-    let last_byte = end - 1;
-    let last_page = last_byte & mask;
-    // +page_len extends past the last page's start to cover all of it.
-    let total_len = last_page + page_len - first_page;
-
-    Ok((first_page as *mut u8, total_len))
-}
-
 /// Make the page(s) covering `address` through `address + len` writable.
 /// Returns the canonical original protection flags (R|X) so the caller can restore them.
 ///
@@ -51,7 +31,8 @@ fn page_aligned_range(address: *mut u8, len: usize) -> anyhow::Result<(*mut u8, 
 /// `address` must be a valid pointer into executable code memory.
 pub unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<i32> {
     let original_flags = PROT_READ | PROT_EXEC;
-    let (page_ptr, total_len) = page_aligned_range(address, len)?;
+    let page_len = page_size().context("failed to query system page size")?;
+    let (page_ptr, total_len) = page_aligned_range(address, len, page_len)?;
 
     let ret = unsafe {
         libc::mprotect(
@@ -75,7 +56,8 @@ pub unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<i32>
 /// # Safety
 /// `address` must be a valid pointer.
 pub unsafe fn restore_permissions(address: *mut u8, len: usize, flags: i32) -> anyhow::Result<()> {
-    let (page_ptr, total_len) = page_aligned_range(address, len)?;
+    let page_len = page_size().context("failed to query system page size")?;
+    let (page_ptr, total_len) = page_aligned_range(address, len, page_len)?;
 
     let ret = unsafe { libc::mprotect(page_ptr.cast(), total_len, flags) };
     if ret != 0 {
