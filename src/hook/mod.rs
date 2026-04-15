@@ -504,6 +504,61 @@ pub fn resolve_export_in(module: &str, export: &str) -> anyhow::Result<*mut u8> 
 }
 
 // -----------------------------------------------------------------------------
+// Panic-safety helper
+// -----------------------------------------------------------------------------
+
+/// Run `body` inside [`std::panic::catch_unwind`] and return `fallback` if it
+/// panics. Intended to wrap the body of a detour function so a panic can't
+/// unwind across the C ABI boundary (which is undefined behavior).
+///
+/// The alternative — setting `panic = "abort"` in the consumer's Cargo profile
+/// — is equally safe but heavier-handed. `detour_guard` lets a single hook
+/// recover gracefully while leaving the rest of the process's panic behavior
+/// unchanged.
+///
+/// The closure is wrapped in [`std::panic::AssertUnwindSafe`] internally so
+/// callers don't need to think about `UnwindSafe` bounds. This is the
+/// pragmatic choice for detours — they're already accepting "panic means
+/// something went catastrophically wrong" and need to produce *some* return
+/// value to hand back to the caller's C code.
+///
+/// On panic, an error is logged at `log::error!` level and `fallback` is
+/// returned.
+///
+/// # Example
+///
+/// ```
+/// use hookworm::hook::detour_guard;
+///
+/// extern "C" fn my_detour(x: i32) -> i32 {
+///     detour_guard(0, || {
+///         // Any panic in here returns 0 and logs at error! level.
+///         x * 2
+///     })
+/// }
+///
+/// assert_eq!(my_detour(21), 42);
+/// ```
+///
+/// @todo layer an attribute-macro (`#[hookworm::detour]`) on top of this —
+///       would auto-wrap a detour function's body, picking `Default::default()`
+///       or an explicit `#[detour(fallback = ...)]` argument as the sentinel.
+///       Requires splitting off a `hookworm-macros` proc-macro subcrate, adding
+///       `syn`/`quote` deps, and a workspace root.
+pub fn detour_guard<F, R>(fallback: R, body: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(r) => r,
+        Err(_) => {
+            log::error!("hookworm: detour panicked — returning fallback");
+            fallback
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Typed hook wrapper
 // -----------------------------------------------------------------------------
 //

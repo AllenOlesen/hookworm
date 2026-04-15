@@ -448,3 +448,39 @@ fn test_install_at_export_unloaded_module_errors() {
         "install_at_export should fail when module is not loaded"
     );
 }
+
+// ---------------------------------------------------------------------------
+// detour_guard — panic-safety wrapper
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_detour_guard_returns_body_value_on_success() {
+    let result = hook::detour_guard(99, || 42);
+    assert_eq!(result, 42);
+}
+
+#[test]
+fn test_detour_guard_returns_fallback_on_panic() {
+    // Silence the default panic hook so the intentional panic doesn't clutter
+    // test output. catch_unwind still observes the panic and returns Err.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+
+    let result = hook::detour_guard(99_i32, || -> i32 {
+        panic!("intentional test panic — detour_guard should catch me");
+    });
+
+    std::panic::set_hook(prev_hook);
+
+    assert_eq!(
+        result, 99,
+        "detour_guard returned body output instead of fallback on panic"
+    );
+}
+
+#[test]
+fn test_detour_guard_passes_through_complex_return_types() {
+    // Make sure the helper works with types that aren't naturally UnwindSafe.
+    let result: Vec<u32> = hook::detour_guard(vec![], || vec![1, 2, 3]);
+    assert_eq!(result, vec![1, 2, 3]);
+}
