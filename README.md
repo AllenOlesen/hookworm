@@ -110,30 +110,42 @@ fn main() -> anyhow::Result<()> {
 ```
 
 To hook a symbol in a specific DLL (e.g. `MessageBoxW` in `user32.dll`),
-resolve the address via `GetProcAddress` yourself and pass it to
-`InlineHook::install_at`:
+use `install_at_export` — it folds the `GetModuleHandleW` + `GetProcAddress`
+lookup into the install call, and doesn't trigger `LoadLibrary`, so it's
+safe inside `DllMain`:
 
 ```rust
 use hookworm::hook;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::core::w;
 
-unsafe fn install_message_box_hook(detour: *const u8) -> anyhow::Result<hook::InlineHook> {
-    let user32 = unsafe { GetModuleHandleW(w!("user32.dll")) };
-    anyhow::ensure!(!user32.is_null(), "user32.dll not loaded");
+type MessageBoxWFn = unsafe extern "system" fn(
+    isize,          // HWND
+    *const u16,     // lpText (PCWSTR)
+    *const u16,     // lpCaption (PCWSTR)
+    u32,            // uType
+) -> i32;
 
-    let target = unsafe { GetProcAddress(user32, c"MessageBoxW".as_ptr().cast()) }
-        .ok_or_else(|| anyhow::anyhow!("MessageBoxW not found"))?;
+unsafe extern "system" fn my_detour(
+    hwnd: isize, text: *const u16, caption: *const u16, style: u32,
+) -> i32 {
+    // ... observe or modify, then optionally call the original via hook.original()
+    0
+}
 
+fn install() -> anyhow::Result<hook::TypedHook<MessageBoxWFn>> {
     unsafe {
-        hook::InlineHook::install_at(
+        hook::TypedHook::<MessageBoxWFn>::install_at_export(
+            "user32.dll",
             "MessageBoxW",
-            target as *mut u8,
-            detour,
+            my_detour,
         )
     }
 }
 ```
+
+If you'd rather resolve the address separately, `hook::resolve_export_in`
+returns the `*mut u8` without installing, and `TypedHook::install_at_raw`
+accepts a raw target pointer (avoids a `transmute` at the call site when
+the address came from an OS lookup API).
 
 ### Calling the original from your detour
 

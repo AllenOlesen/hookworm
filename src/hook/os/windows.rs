@@ -1,6 +1,7 @@
 use super::common::page_aligned_range;
 use anyhow::{Context, anyhow};
 use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
@@ -172,4 +173,42 @@ pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
     // Function pointer → raw pointer. Route through usize to stay on the supported
     // cast path (Rust permits `fn as usize` and `usize as *mut _`).
     Ok(func_addr as usize as *mut u8)
+}
+
+/// Resolve a named export of a specific loaded module.
+///
+/// Uses `GetModuleHandleW(module)` + `GetProcAddress(handle, export)`. Returns
+/// `Err` if the module is not already loaded into the current process (we do
+/// not `LoadLibrary` — auto-loading inside a DllMain context risks loader-lock
+/// deadlock, and consumers typically want to hook modules that are definitely
+/// already mapped).
+pub fn resolve_export_in(module: &str, export: &str) -> anyhow::Result<*mut u8> {
+    // Module names are UTF-16 on Win32; build a null-terminated wide string.
+    let module_wide: Vec<u16> = module.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let handle = unsafe { GetModuleHandleW(module_wide.as_ptr()) };
+    if handle.is_null() {
+        return Err(anyhow!(
+            "GetModuleHandleW('{module}') returned null (module not loaded): GetLastError {}",
+            unsafe { GetLastError() }
+        ));
+    }
+
+    // Export names are ASCII / narrow (PCSTR). CString forbids interior nulls
+    // and ensures the trailing null GetProcAddress requires.
+    let export_c =
+        std::ffi::CString::new(export).context("failed to create CString from export name")?;
+    let farproc = unsafe { GetProcAddress(handle, export_c.as_ptr().cast()) };
+    let f = farproc.with_context(|| {
+        format!(
+            "GetProcAddress('{export}') returned null in module '{module}': GetLastError {}",
+            unsafe { GetLastError() }
+        )
+    })?;
+
+    log::debug!(
+        "resolved export '{module}!{export}' @ {f:p}",
+        f = f as *const u8
+    );
+    Ok(f as usize as *mut u8)
 }

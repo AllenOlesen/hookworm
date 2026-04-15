@@ -160,3 +160,36 @@ pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
 
     Ok(func_addr)
 }
+
+/// Resolve a named export of a specific loaded shared library.
+///
+/// Uses `dlopen(module, RTLD_NOLOAD | RTLD_LAZY)` + `dlsym(handle, export)`.
+/// `RTLD_NOLOAD` means `dlopen` will return a handle to the library only if
+/// it's *already* loaded; it will not load it. Returns `Err` if the library
+/// isn't loaded — consumers who need to hook a not-yet-loaded library should
+/// `dlopen` it themselves and then use [`resolve_symbol`] or pass the address
+/// to `InlineHook::install_at`.
+///
+/// `module` is typically a `soname` like `"libc.so.6"`, `"libssl.so.3"`, or
+/// an absolute path. Whatever `dlopen(3)` accepts.
+pub fn resolve_export_in(module: &str, export: &str) -> anyhow::Result<*mut u8> {
+    // RTLD_NOLOAD | RTLD_LAZY: return an existing handle if loaded, otherwise
+    // fail rather than triggering a load.
+    let flags = libc::RTLD_NOLOAD | libc::RTLD_LAZY;
+    let lib = unsafe { libloading::os::unix::Library::open(Some(module), flags) }
+        .with_context(|| format!("module '{module}' is not loaded"))?;
+
+    let export_c =
+        std::ffi::CString::new(export).context("failed to create CString from export name")?;
+
+    let func_addr = unsafe {
+        // Signature is a placeholder — we immediately convert to a raw pointer.
+        let sym: libloading::os::unix::Symbol<unsafe extern "C" fn()> = lib
+            .get(export_c.as_bytes_with_nul())
+            .with_context(|| format!("export '{export}' not found in '{module}'"))?;
+        sym.as_raw_ptr() as *mut u8
+    };
+
+    log::debug!("resolved export '{module}!{export}' @ {func_addr:p}");
+    Ok(func_addr)
+}

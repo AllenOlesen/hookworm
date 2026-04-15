@@ -243,6 +243,42 @@ impl InlineHook {
         Ok(hook)
     }
 
+    /// Install a hook on a named export of a specific loaded module.
+    ///
+    /// Collapses the `GetModuleHandleW` + `GetProcAddress` (Windows) or
+    /// `dlopen` + `dlsym` (Linux) lookup into one call, then delegates to
+    /// [`Self::install_at`]. The hook is named `"{module}!{export}"` for
+    /// log / debug output.
+    ///
+    /// The module must already be loaded — this function does **not** trigger
+    /// `LoadLibrary` / `dlopen`-with-loading, to stay safe inside contexts
+    /// like `DllMain` where auto-loading can deadlock the loader lock.
+    ///
+    /// On Linux, `module` is a soname or path that `dlopen(3)` accepts
+    /// (e.g. `"libc.so.6"`, `"/usr/lib/libssl.so.3"`). On Windows it's a
+    /// filename that `GetModuleHandleW` accepts (e.g. `"user32.dll"`).
+    ///
+    /// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
+    ///
+    /// # Safety
+    /// Same as [`Self::install_at`]: `detour` must have a calling convention
+    /// compatible with the target. The resolved target must be a valid function
+    /// entry point with ~14 bytes of non-terminating prologue.
+    ///
+    /// # Errors
+    /// Returns `Err` if the module isn't loaded, the export isn't found, or
+    /// any of the install-path errors from [`Self::install_at`].
+    pub unsafe fn install_at_export(
+        module: &str,
+        export: &str,
+        detour: *const u8,
+    ) -> anyhow::Result<Self> {
+        let target = os::resolve_export_in(module, export)
+            .with_context(|| format!("failed to resolve '{module}!{export}'"))?;
+        let name = format!("{module}!{export}");
+        unsafe { Self::install_at(&name, target, detour) }
+    }
+
     pub fn function_name(&self) -> &str {
         &self.function_name
     }
@@ -445,19 +481,40 @@ pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
     Ok(func_addr)
 }
 
+/// Resolve a named export of a specific loaded module.
+///
+/// On Windows, uses `GetModuleHandleW(module)` + `GetProcAddress(handle, export)`.
+/// On Linux, uses `dlopen(module, RTLD_NOLOAD | RTLD_LAZY)` + `dlsym(handle, export)`.
+///
+/// The module must already be loaded — neither path triggers an active load
+/// (`LoadLibrary` / `dlopen`-with-loading), which keeps this safe to call from
+/// restricted contexts like `DllMain` on Windows. Pass an absolute path or
+/// soname that the OS accepts: `"user32.dll"` / `"ntdll.dll"` on Windows,
+/// `"libc.so.6"` / `"/usr/lib/libssl.so.3"` on Linux.
+///
+/// For the common "hook an export" flow, prefer [`InlineHook::install_at_export`]
+/// or [`TypedHook::install_at_export`], which fold the resolution and install
+/// steps into one call.
+///
+/// # Errors
+/// Returns `Err` if the module isn't loaded, the export isn't found in that
+/// module, or the export name contains an interior null byte.
+pub fn resolve_export_in(module: &str, export: &str) -> anyhow::Result<*mut u8> {
+    os::resolve_export_in(module, export)
+}
+
 // -----------------------------------------------------------------------------
 // Typed hook wrapper
 // -----------------------------------------------------------------------------
 //
-// @todo ergonomic layer on top of TypedHook: a `static_detour!` macro that hides
+// @todo ergonomic layer on top of TypedHook: a `static_detour!` like macro that hides
 //       the `static OnceLock<TypedHook<...>>` boilerplate entirely. Expanded code
 //       would look like `retour-rs`'s static_detour! — users would write a
 //       closure body that calls `Hook.call(args)` to invoke the original, and
 //       the macro would generate the static plus a typed handle with
 //       .initialize/.enable/.disable/.call. Would still use a static under the
 //       hood (no way to avoid it without per-hook runtime codegen), just hide
-//       it from user code. Est. effort: ~half day for a single-arity version,
-//       ~1-2 days including variadic-style tuple arg support.
+//       it from user code.
 
 /// Type-safe wrapper around [`InlineHook`] parameterized by the target's function
 /// pointer type `F`. Use when you want to call the original function from within
@@ -542,22 +599,71 @@ impl<F: Copy> TypedHook<F> {
     /// # Errors
     /// Same as [`InlineHook::install_at`].
     pub unsafe fn install(name: &str, target: F, detour: F) -> anyhow::Result<Self> {
-        const {
-            assert!(
-                size_of::<F>() == size_of::<*const u8>(),
-                "TypedHook::install: F must be a pointer-sized function pointer type"
-            );
-        }
-
-        // Safety: F is pointer-sized (checked above); the caller contract requires
-        // F to be a function pointer, so these transmutes produce valid code addresses.
+        Self::assert_f_is_pointer_sized();
         let target_ptr = unsafe { std::mem::transmute_copy::<F, *mut u8>(&target) };
+        unsafe { Self::install_at_raw(name, target_ptr, detour) }
+    }
+
+    /// Install a typed hook when the target address was resolved manually (e.g. via
+    /// `GetProcAddress`, `dlsym`, or any other lookup API that hands you a raw
+    /// pointer). Avoids the `transmute` round-trip users would otherwise need at the
+    /// call site — we transmute the detour here and delegate to [`InlineHook::install_at`].
+    ///
+    /// See [`InlineHook::install_at`] for the full safety and error contract.
+    ///
+    /// # Safety
+    /// Same as [`Self::install`], except the caller supplies `target` as a raw
+    /// pointer directly. The pointer must reference a function whose signature is
+    /// compatible with `F`; nothing in the type system enforces this.
+    ///
+    /// # Errors
+    /// Same as [`InlineHook::install_at`].
+    pub unsafe fn install_at_raw(name: &str, target: *mut u8, detour: F) -> anyhow::Result<Self> {
+        Self::assert_f_is_pointer_sized();
         let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
-        let inner = unsafe { InlineHook::install_at(name, target_ptr, detour_ptr) }?;
+        let inner = unsafe { InlineHook::install_at(name, target, detour_ptr) }?;
         Ok(TypedHook {
             inner,
             _sig: PhantomData,
         })
+    }
+
+    /// Install a typed hook on a named export of a specific loaded module.
+    ///
+    /// Convenience wrapper over [`InlineHook::install_at_export`] that keeps the
+    /// typed `F` signature. See that method's docs for platform semantics (Windows
+    /// `GetModuleHandleW` + `GetProcAddress`; Linux `dlopen(RTLD_NOLOAD)` + `dlsym`)
+    /// and the no-auto-load rule.
+    ///
+    /// The hook's display name is `"{module}!{export}"`.
+    ///
+    /// # Safety
+    /// Same as [`Self::install`]: `detour`'s calling convention must match the
+    /// resolved target's. `F` must be pointer-sized.
+    ///
+    /// # Errors
+    /// Returns `Err` if the module isn't loaded, the export isn't found, or any of
+    /// the install-path errors from [`InlineHook::install_at`].
+    pub unsafe fn install_at_export(module: &str, export: &str, detour: F) -> anyhow::Result<Self> {
+        Self::assert_f_is_pointer_sized();
+        let target = os::resolve_export_in(module, export)
+            .with_context(|| format!("failed to resolve '{module}!{export}'"))?;
+        let name = format!("{module}!{export}");
+        unsafe { Self::install_at_raw(&name, target, detour) }
+    }
+
+    /// Compile-time check that `F` is pointer-sized. Fails the build with a clear
+    /// message if someone parameterizes `TypedHook<SomeStruct>` instead of a fn
+    /// pointer, preventing the transmutes in the install paths from silently
+    /// miscopying bytes.
+    #[inline(always)]
+    fn assert_f_is_pointer_sized() {
+        const {
+            assert!(
+                size_of::<F>() == size_of::<*const u8>(),
+                "TypedHook<F>: F must be a pointer-sized function pointer type"
+            );
+        }
     }
 
     /// Return the trampoline as a typed function pointer. Calling it runs the
@@ -570,12 +676,7 @@ impl<F: Copy> TypedHook<F> {
         // every target this library supports). If someone parameterizes
         // TypedHook<SomeStruct>, this fails to build with a clear message
         // instead of silently miscopying bytes.
-        const {
-            assert!(
-                size_of::<F>() == size_of::<*const u8>(),
-                "TypedHook<F>: F must be a pointer-sized function pointer type"
-            );
-        }
+        Self::assert_f_is_pointer_sized();
 
         let tramp = self.inner.trampoline();
         // Safety: `F` is pointer-sized (checked above) and the caller supplied
