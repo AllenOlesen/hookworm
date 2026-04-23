@@ -151,7 +151,9 @@ the address came from an OS lookup API).
 
 Use `TypedHook<F>` — the function-pointer type parameter lets you get a
 typed original back. The hook handle needs to live somewhere the detour
-can reach; a `static OnceLock` is the canonical pattern.
+can reach; a `static OnceLock` is the canonical pattern. `install_into`
+(and the sibling `install_at_export_into`) install the hook and place it
+into the slot in one call.
 
 ```rust
 use hookworm::hook::TypedHook;
@@ -177,16 +179,14 @@ extern "C" fn logging_detour(x: i32) -> i32 {
 fn main() -> anyhow::Result<()> {
     // SAFETY: detour signature matches target; the detour doesn't escape
     // the hook's lifetime.
-    let hook = unsafe {
-        TypedHook::install(
+    unsafe {
+        TypedHook::install_into(
+            &COMPUTE_HOOK,
             "compute",
             compute as ComputeFn,
             logging_detour as ComputeFn,
         )
     }?;
-    COMPUTE_HOOK
-        .set(hook)
-        .map_err(|_| anyhow::anyhow!("hook already set"))?;
 
     // Prints "compute(21) was called" / "  returned 42" and returns 42.
     assert_eq!(compute(21), 42);
