@@ -4,6 +4,7 @@ use anyhow::Context;
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::copy_nonoverlapping;
+use std::sync::OnceLock;
 
 /// RAII guard that makes a code region writable and restores its original permissions on drop.
 /// If `restore()` is called explicitly, its result is returned to the caller; otherwise the
@@ -705,6 +706,54 @@ impl<F: Copy> TypedHook<F> {
             .with_context(|| format!("failed to resolve '{module}!{export}'"))?;
         let name = format!("{module}!{export}");
         unsafe { Self::install_at_raw(&name, target, detour) }
+    }
+
+    /// Install a typed hook and place it into `slot` in a single call, returning a
+    /// reference to the now-live hook inside the [`OnceLock`]. Collapses the common
+    /// two-line `install` + `slot.set(...).map_err(...)` pattern.
+    ///
+    /// If `slot` already contains a hook the freshly-built hook is dropped, which
+    /// uninstalls the target patch via `InlineHook::drop`. Treat a double-install as
+    /// a programming error; no previously-installed hook inside `slot` is disturbed.
+    ///
+    /// # Safety
+    /// Same as [`Self::install`].
+    ///
+    /// # Errors
+    /// Install errors from [`Self::install`], or `"hook slot already initialized"`
+    /// if `slot` was already set.
+    pub unsafe fn install_into(
+        slot: &'static OnceLock<Self>,
+        name: &str,
+        target: F,
+        detour: F,
+    ) -> anyhow::Result<&'static Self> {
+        let hook = unsafe { Self::install(name, target, detour) }?;
+        slot.set(hook)
+            .map_err(|_| anyhow::anyhow!("hook slot already initialized"))?;
+        Ok(slot.get().expect("slot was just set"))
+    }
+
+    /// Install a typed hook on a named export and place it into `slot` in a single
+    /// call. See [`Self::install_at_export`] for module/export lookup semantics and
+    /// [`Self::install_into`] for slot semantics.
+    ///
+    /// # Safety
+    /// Same as [`Self::install_at_export`].
+    ///
+    /// # Errors
+    /// Resolve/install errors from [`Self::install_at_export`], or
+    /// `"hook slot already initialized"` if `slot` was already set.
+    pub unsafe fn install_at_export_into(
+        slot: &'static OnceLock<Self>,
+        module: &str,
+        export: &str,
+        detour: F,
+    ) -> anyhow::Result<&'static Self> {
+        let hook = unsafe { Self::install_at_export(module, export, detour) }?;
+        slot.set(hook)
+            .map_err(|_| anyhow::anyhow!("hook slot already initialized"))?;
+        Ok(slot.get().expect("slot was just set"))
     }
 
     /// Compile-time check that `F` is pointer-sized. Fails the build with a clear

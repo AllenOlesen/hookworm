@@ -304,24 +304,93 @@ extern "C" fn typed_detour_adds_one_to_original() -> u64 {
 fn test_typed_hook_detour_can_call_original() {
     assert_eq!(test_target_typed_hook(), ORIGINAL_RESULT);
 
-    let hook = unsafe {
-        hook::TypedHook::install(
+    unsafe {
+        hook::TypedHook::install_into(
+            &TYPED_HOOK,
             "test_target_typed_hook",
             test_target_typed_hook as TypedTargetFn,
             typed_detour_adds_one_to_original as TypedTargetFn,
         )
     }
     .expect("typed hook install failed");
-    TYPED_HOOK
-        .set(hook)
-        .map_err(|_| "TYPED_HOOK already set")
-        .unwrap();
 
     // The detour should call the original (36) and add 1, yielding 37.
     assert_eq!(
         test_target_typed_hook(),
         ORIGINAL_RESULT + 1,
         "typed detour did not call original + 1"
+    );
+}
+
+define_target!(test_target_install_into);
+define_target!(test_target_install_into_double_first);
+define_target!(test_target_install_into_double_second);
+
+static INSTALL_INTO_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
+static INSTALL_INTO_DOUBLE_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
+
+extern "C" fn install_into_detour() -> u64 {
+    HOOKED_RESULT
+}
+
+#[test]
+fn test_typed_hook_install_into_populates_slot() {
+    assert_eq!(test_target_install_into(), ORIGINAL_RESULT);
+
+    let hook_ref = unsafe {
+        hook::TypedHook::install_into(
+            &INSTALL_INTO_HOOK,
+            "test_target_install_into",
+            test_target_install_into as TypedTargetFn,
+            install_into_detour as TypedTargetFn,
+        )
+    }
+    .expect("install_into failed");
+
+    assert!(hook_ref.is_active(), "returned hook should be active");
+    assert_eq!(test_target_install_into(), HOOKED_RESULT);
+}
+
+#[test]
+fn test_typed_hook_install_into_double_install_errors() {
+    unsafe {
+        hook::TypedHook::install_into(
+            &INSTALL_INTO_DOUBLE_HOOK,
+            "test_target_install_into_double_first",
+            test_target_install_into_double_first as TypedTargetFn,
+            install_into_detour as TypedTargetFn,
+        )
+    }
+    .expect("first install_into should succeed");
+
+    assert_eq!(test_target_install_into_double_first(), HOOKED_RESULT);
+
+    // Use a distinct target for the second attempt so its drop-on-failure
+    // uninstall doesn't touch the first hook's prologue.
+    let err = unsafe {
+        hook::TypedHook::install_into(
+            &INSTALL_INTO_DOUBLE_HOOK,
+            "test_target_install_into_double_second",
+            test_target_install_into_double_second as TypedTargetFn,
+            install_into_detour as TypedTargetFn,
+        )
+    }
+    .expect_err("second install_into should fail");
+
+    assert!(
+        err.to_string().contains("slot already initialized"),
+        "unexpected error: {err}"
+    );
+
+    assert_eq!(
+        test_target_install_into_double_first(),
+        HOOKED_RESULT,
+        "first hook should remain live after second install_into failure"
+    );
+    assert_eq!(
+        test_target_install_into_double_second(),
+        ORIGINAL_RESULT,
+        "second target should be restored after dropped hook uninstalled it"
     );
 }
 
