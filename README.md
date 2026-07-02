@@ -279,13 +279,43 @@ cargo build --target x86_64-pc-windows-msvc
 Tests require `--test-threads=1` because they modify code memory that's
 shared across the test binary.
 
+### Test harnesses
+
+Two runnable harnesses exercise the full hook lifecycle end-to-end and print a
+per-step PASS/FAIL report, exiting non-zero on any failure.
+
+- **Pure-Rust** (`examples/harness.rs`) — cross-platform, no C toolchain:
+
+  ```bash
+  cargo run --example harness
+  ```
+
+  Covers install / disable / enable / uninstall and the typed
+  observe-and-forward pattern on every OS; symbol-name and export resolution
+  are additionally checked on Linux.
+
+- **C consumer** (`capi/`) — proves the FFI boundary by linking a C driver
+  against a minimal cdylib shim over the library. Needs a C compiler:
+
+  ```bash
+  ./capi/run.sh      # Linux/macOS (set CC to override the compiler)
+  ./capi/run.ps1     # Windows (MSVC `cl`; see the script header)
+  ```
+
+  `capi/` is a standalone crate, kept separate so the library's own manifest
+  and published artifacts stay untouched.
+
 ## Further reading
 
-- `CLAUDE.md` — architecture overview, build/test instructions, code
-  conventions, and the library's supported-use-case envelope.
-- `KNOWN_ISSUES.md` — audit findings (most resolved; one open item) and
-  tracked future work (RIP-relative relocation, `static_detour!` macro,
-  caller-provided target length).
+The crate's rustdoc is the authoritative reference — it documents the calling-
+convention rules, threading contract, symbol-resolution scope, and the full
+supported-use-case envelope:
+
+```bash
+cargo doc --open
+```
+
+Start from the `hook::InlineHook` and `hook::TypedHook` types.
 
 ## License
 

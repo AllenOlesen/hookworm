@@ -7,7 +7,7 @@ description = "Runtime inline function hooking for x86_64 Linux and Windows"
 repository = "https://github.com/AllenOlesen/hookworm"
 readme = "README.md"
 keywords = ["hook", "detour", "inline-hook", "trampoline", "x86_64"]
-categories = ["development-tools::debugging", "no-std::no-alloc"]
+categories = ["development-tools::debugging"]
 
 [dependencies]
 anyhow = "1.0.102"

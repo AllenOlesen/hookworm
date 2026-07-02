@@ -1,1 +1,0 @@
-void hook_me();

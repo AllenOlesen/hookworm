@@ -1,0 +1,16 @@
+# Standalone cdylib that exposes a minimal C ABI over `hookworm`, so a C driver
+# can link it and exercise the hook lifecycle across the FFI boundary. It is
+# deliberately NOT part of the main crate: keeping it separate leaves the
+# library's manifest and published artifacts (rlib only) untouched. This crate
+# is never published — it exists purely for the C-consumer harness.
+[package]
+name = "hookworm_capi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hookworm = { path = ".." }
