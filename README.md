@@ -55,7 +55,7 @@ extern "C" fn my_detour(x: i32) -> i32 {
     x + 1000 // completely replace the original behavior
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(compute(5), 10);
 
     // SAFETY: `compute` is a valid function entry point with a prologue
@@ -95,7 +95,7 @@ extern "system" fn my_detour(arg: i32) -> i32 {
     arg + 1
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _hook = unsafe {
         hook::InlineHook::install_at(
             "my_message_box",
@@ -131,7 +131,7 @@ unsafe extern "system" fn my_detour(
     0
 }
 
-fn install() -> anyhow::Result<hook::TypedHook<MessageBoxWFn>> {
+fn install() -> Result<hook::TypedHook<MessageBoxWFn>, Box<dyn std::error::Error>> {
     unsafe {
         hook::TypedHook::<MessageBoxWFn>::install_at_export(
             "user32.dll",
@@ -176,7 +176,7 @@ extern "C" fn logging_detour(x: i32) -> i32 {
     result
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: detour signature matches target; the detour doesn't escape
     // the hook's lifetime.
     unsafe {
@@ -211,7 +211,7 @@ extern "C" fn detour() -> u64 {
     99
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Uses dlsym under the hood. Requires -rdynamic when hooking symbols
     // defined in the main binary (already set in .cargo/config.toml).
     let _hook = unsafe {

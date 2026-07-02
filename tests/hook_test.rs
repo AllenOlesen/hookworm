@@ -208,9 +208,15 @@ fn test_double_install_returns_error() {
             test_destination as *const u8,
         )
     };
+    // The already-written JMP stub is a flow terminator, so the engine rejects
+    // the re-install as "prologue too short" — assert the concrete variant, which
+    // the typed error makes possible (previously only a string was available).
     assert!(
-        result.is_err(),
-        "second install on the same target should return an error"
+        matches!(
+            result.unwrap_err(),
+            hook::HookError::PrologueTooShort { .. }
+        ),
+        "second install should fail with PrologueTooShort"
     );
 }
 
@@ -378,8 +384,8 @@ fn test_typed_hook_install_into_double_install_errors() {
     .expect_err("second install_into should fail");
 
     assert!(
-        err.to_string().contains("slot already initialized"),
-        "unexpected error: {err}"
+        matches!(err, hook::HookError::SlotInitialized),
+        "unexpected error: {err:?}"
     );
 
     assert_eq!(
