@@ -89,12 +89,6 @@ fn get_original_instructions(
     // until we've covered enough bytes to fit the hook stub. Only reads as many bytes as
     // the decoder actually consumes, so a small function near the end of a mapping is much
     // less likely to fault than a fixed over-read would be.
-    //
-    // @todo accept an optional caller-provided target length so we can refuse hooks
-    //       on functions known to be shorter than `hook_len` without relying on the
-    //       flow-terminator heuristic below. The heuristic covers the common cases
-    //       (ret / tail-jmp / ud2) but misses functions that end without a
-    //       terminator in their first 14 bytes (e.g. a long straight-line body).
     let decoder = Decoder::new64();
     let mut saved_instructions: Vec<Instruction<VisibleOperands>> = Vec::new();
     let mut offset: usize = 0;

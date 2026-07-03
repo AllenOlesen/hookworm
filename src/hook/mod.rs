@@ -550,12 +550,6 @@ pub fn resolve_export_in(module: &str, export: &str) -> Result<*mut u8> {
 ///
 /// assert_eq!(my_detour(21), 42);
 /// ```
-///
-/// @todo layer an attribute-macro (`#[hookworm::detour]`) on top of this —
-///       would auto-wrap a detour function's body, picking `Default::default()`
-///       or an explicit `#[detour(fallback = ...)]` argument as the sentinel.
-///       Requires splitting off a `hookworm-macros` proc-macro subcrate, adding
-///       `syn`/`quote` deps, and a workspace root.
 pub fn detour_guard<F, R>(fallback: R, body: F) -> R
 where
     F: FnOnce() -> R,
@@ -572,15 +566,6 @@ where
 // -----------------------------------------------------------------------------
 // Typed hook wrapper
 // -----------------------------------------------------------------------------
-//
-// @todo ergonomic layer on top of TypedHook: a `static_detour!` like macro that hides
-//       the `static OnceLock<TypedHook<...>>` boilerplate entirely. Expanded code
-//       would look like `retour-rs`'s static_detour! — users would write a
-//       closure body that calls `Hook.call(args)` to invoke the original, and
-//       the macro would generate the static plus a typed handle with
-//       .initialize/.enable/.disable/.call. Would still use a static under the
-//       hood (no way to avoid it without per-hook runtime codegen), just hide
-//       it from user code.
 
 /// Type-safe wrapper around [`InlineHook`] parameterized by the target's function
 /// pointer type `F`. Use when you want to call the original function from within
@@ -609,8 +594,7 @@ where
 /// ```
 ///
 /// The `OnceLock` (or another static) is still needed because detours are
-/// invoked via raw JMP with no closure environment. See the `@todo` above for
-/// a planned macro that hides this boilerplate.
+/// invoked via raw JMP with no closure environment.
 ///
 /// All threading, overlap, and calling-convention constraints from
 /// [`InlineHook`] apply here too — this wrapper adds type safety, not additional

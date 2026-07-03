@@ -19,9 +19,6 @@ pub fn page_size() -> Result<usize> {
 /// supported platform. JIT mappings already marked R|W|X would be silently downgraded
 /// to R|X on restore, since we don't query the actual prior permissions.
 ///
-/// @todo query actual page permissions portably (e.g. mach_vm_region on macOS, parsing
-///       VMM region info on linux) to preserve R|W|X on JIT pages instead of downgrading
-///
 /// # Safety
 /// `address` must be a valid pointer into executable code memory.
 pub unsafe fn make_writable(address: *mut u8, len: usize) -> Result<i32> {
