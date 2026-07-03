@@ -431,9 +431,14 @@ impl Drop for InlineHook {
             );
         }
 
-        // Free the trampoline if it wasn't already freed by uninstall (e.g. if the hook
-        // was never fully installed but the trampoline was allocated).
-        if !self.trampoline_address.is_null() && self.trampoline_size > 0 {
+        // Free the trampoline only if the target is no longer patched to jump into it.
+        // If `installed` is still true here, the uninstall() above failed to restore the
+        // original prologue: the target still holds a JMP into the trampoline, so freeing
+        // it would turn the documented safe-disabled state into a jump to unmapped memory
+        // on the next call. Leak the mapping instead — a small, bounded leak beats a
+        // guaranteed fault. When the hook was never fully installed (or uninstall()
+        // succeeded), `installed` is false and this correctly reclaims the trampoline.
+        if !self.installed && !self.trampoline_address.is_null() && self.trampoline_size > 0 {
             unsafe {
                 if let Err(e) =
                     os::free_executable(self.trampoline_address as *mut u8, self.trampoline_size)
@@ -822,5 +827,74 @@ impl<F: Copy> TypedHook<F> {
     /// Escape hatch: access the underlying untyped [`InlineHook`].
     pub fn as_inner(&self) -> &InlineHook {
         &self.inner
+    }
+}
+
+#[cfg(all(test, unix))]
+mod drop_tests {
+    use super::*;
+
+    // Probe whether every page in [addr, addr + len) is currently mapped. mincore walks
+    // the VMAs and returns ENOMEM if any page in the range is unmapped, without touching
+    // the pages — a UB-free "is this still mapped?" check.
+    fn is_mapped(addr: *const u8, len: usize) -> bool {
+        let mut residency = vec![0u8; len.div_ceil(4096)];
+        let ret = unsafe { libc::mincore(addr as *mut _, len, residency.as_mut_ptr().cast()) };
+        ret == 0
+    }
+
+    fn map_page() -> (*mut u8, usize) {
+        let len = 4096;
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED, "mmap failed");
+        (p as *mut u8, len)
+    }
+
+    /// Regression test for the `Drop`-frees-trampoline-while-target-points-at-it bug.
+    ///
+    /// If `uninstall()` fails to restore the original prologue during `Drop`, the target
+    /// still holds a JMP into the trampoline. `Drop` must leak the trampoline rather than
+    /// free it — freeing it would leave the target jumping into unmapped memory and crash
+    /// on the next call. We force the restore to fail by pointing `target_address` at an
+    /// unmapped page, so the restoring `mprotect` fails with ENOMEM and `installed` stays
+    /// true. Before the fix, `Drop` unconditionally `munmap`'d the trampoline here.
+    #[test]
+    fn drop_leaks_trampoline_when_restore_fails() {
+        // A live trampoline mapping we can probe after Drop.
+        let (tramp, tramp_len) = map_page();
+        // A page we immediately unmap, yielding a reliably-unmapped target address.
+        let (target, target_len) = map_page();
+        assert_eq!(unsafe { libc::munmap(target.cast(), target_len) }, 0);
+
+        {
+            let hook = InlineHook {
+                function_name: "regression".to_string(),
+                installed: true,
+                active: false, // skip disable() so uninstall() goes straight to the restore
+                overwrite_size: 14,
+                target_address: target, // unmapped -> restore's mprotect fails, installed stays true
+                detour_address: std::ptr::null(),
+                trampoline_address: tramp,
+                trampoline_size: tramp_len,
+            };
+            drop(hook);
+        }
+
+        assert!(
+            is_mapped(tramp, tramp_len),
+            "trampoline was freed despite the target still pointing into it"
+        );
+
+        // Reclaim the intentionally-leaked mapping so the test process stays clean.
+        unsafe { libc::munmap(tramp.cast(), tramp_len) };
     }
 }
