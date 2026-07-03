@@ -1,0 +1,140 @@
+//! Error type for the hook engine.
+//!
+//! [`HookError`] is a flat, matchable enum: consumers can distinguish a
+//! structurally un-hookable target ([`HookError::PrologueTooShort`],
+//! [`HookError::NotRelocatable`]) from a transient OS failure
+//! ([`HookError::Os`]) or a lookup miss ([`HookError::SymbolNotFound`]) and
+//! react accordingly. Addresses are carried as `usize` (not raw pointers) so the
+//! error stays `Send + Sync + 'static`, and no `zydis` types appear in any
+//! variant, keeping the decoder out of the public API.
+
+/// Result alias for the hook engine. Equivalent to
+/// `core::result::Result<T, HookError>`.
+pub type Result<T> = core::result::Result<T, HookError>;
+
+/// Everything that can go wrong installing, mutating, or removing a hook.
+///
+/// `#[non_exhaustive]` — match with a wildcard arm; new variants may be added in
+/// future minor releases.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum HookError {
+    /// A symbol name could not be resolved in the searched scope (main module
+    /// for [`resolve_symbol`](crate::hook::resolve_symbol)).
+    #[error("symbol '{0}' not found")]
+    SymbolNotFound(String),
+
+    /// A module (shared library / DLL) is not loaded in the process. The engine
+    /// never triggers a load, so an unloaded module is an error rather than a
+    /// `dlopen` / `LoadLibrary`.
+    #[error("module '{0}' is not loaded")]
+    ModuleNotLoaded(String),
+
+    /// The module is loaded but does not export the requested symbol.
+    #[error("export '{export}' not found in module '{module}'")]
+    ExportNotFound { module: String, export: String },
+
+    /// A name passed for symbol/export lookup contained an interior NUL byte and
+    /// could not be converted to a C string.
+    #[error("name '{0}' contains an interior NUL byte")]
+    InvalidName(String),
+
+    /// The target's prologue is too short to hold the 14-byte JMP stub: a
+    /// control-flow terminator was reached before covering enough bytes. The
+    /// function cannot be inline-hooked — use a different technique (GOT/IAT).
+    #[error(
+        "target at {address:#x} is too short to hook: hit {mnemonic} after \
+         {covered} bytes but need at least {needed}"
+    )]
+    PrologueTooShort {
+        address: usize,
+        mnemonic: String,
+        covered: usize,
+        needed: usize,
+    },
+
+    /// A displaced prologue instruction uses RIP-relative addressing and cannot
+    /// be relocated into the trampoline. Typical of tail-call thunks.
+    #[error("instruction '{0}' uses RIP-relative addressing and cannot be relocated")]
+    NotRelocatable(String),
+
+    /// An instruction could not be decoded while reading the target's prologue —
+    /// the bytes at `address` are not valid x86-64, or the target isn't a real
+    /// function entry point.
+    #[error("failed to decode instruction at {address:#x}: {detail}")]
+    Decode { address: usize, detail: String },
+
+    /// A raw code pointer / range failed validation before use. Match on `kind`
+    /// to distinguish the failure modes without inspecting message text.
+    #[error("invalid code range at {address:#x}: {kind}")]
+    InvalidCodeRange {
+        address: usize,
+        kind: CodeRangeError,
+    },
+
+    /// A lifecycle method was called in a state that doesn't allow it — e.g.
+    /// enabling an already-active hook, or uninstalling one that isn't
+    /// installed. These indicate a caller logic error, not an environmental
+    /// failure.
+    #[error("invalid hook state: {0}")]
+    InvalidState(&'static str),
+
+    /// A hook slot (e.g. the `OnceLock` in `install_into`) was already
+    /// initialized.
+    #[error("hook slot already initialized")]
+    SlotInitialized,
+
+    /// An OS memory or query operation (`mprotect`, `mmap`, `VirtualProtect`,
+    /// …) failed. The underlying `errno` / `GetLastError` is carried as the
+    /// source `std::io::Error`.
+    #[error("OS operation '{op}' failed")]
+    Os {
+        op: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// An internal invariant was violated (e.g. a page size that isn't a power
+    /// of two). Indicates a bug in the engine or a pathological environment.
+    #[error("internal invariant violated: {0}")]
+    Internal(&'static str),
+}
+
+/// The specific way a raw code pointer / range failed validation, carried by
+/// [`HookError::InvalidCodeRange`].
+///
+/// A closed, matchable category — callers can branch on the failure mode without
+/// parsing message text. `#[non_exhaustive]` — match with a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CodeRangeError {
+    /// The code pointer was null.
+    #[error("code pointer is null")]
+    Null,
+
+    /// The code range had zero length.
+    #[error("code range has zero length")]
+    ZeroLength,
+
+    /// A base address plus its length (or a derived address) overflowed the
+    /// address space.
+    #[error("address computation overflows the address space")]
+    AddressOverflow,
+
+    /// The range length exceeded `isize::MAX`, which `slice::from_raw_parts`
+    /// forbids.
+    #[error("code range length exceeds isize::MAX")]
+    LengthExceedsIsizeMax,
+}
+
+impl HookError {
+    /// Construct an [`HookError::Os`] from the current OS error (`errno` /
+    /// `GetLastError`). Call immediately after the failing syscall, before any
+    /// other call can clobber the thread-local error.
+    pub(crate) fn os(op: &'static str) -> Self {
+        HookError::Os {
+            op,
+            source: std::io::Error::last_os_error(),
+        }
+    }
+}

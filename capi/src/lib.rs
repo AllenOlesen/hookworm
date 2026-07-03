@@ -79,7 +79,7 @@ pub unsafe extern "C" fn hookworm_free(hook: *mut InlineHook) {
 }
 
 /// Shared adapter: null-check the handle, run `op`, collapse to a 0/-1 C code.
-/// Generic over the error type so this crate needn't name `anyhow` directly.
+/// Generic over the error type so this crate needn't name `hookworm::hook::HookError`.
 fn result_to_code<E: std::fmt::Debug>(
     hook: *mut InlineHook,
     op: impl FnOnce(&mut InlineHook) -> Result<(), E>,

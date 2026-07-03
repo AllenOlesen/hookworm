@@ -1,6 +1,6 @@
+use crate::hook::error::{CodeRangeError, HookError, Result};
 use crate::hook::os;
 use crate::hook::validate_code_ptr;
-use anyhow::Context;
 use std::slice;
 use zydis::{Decoder, Instruction, Mnemonic, VisibleOperands};
 
@@ -41,11 +41,10 @@ fn is_flow_terminator(mnemonic: Mnemonic) -> bool {
 unsafe fn decode_one_instruction(
     decoder: &Decoder,
     base: *const u8,
-) -> anyhow::Result<Instruction<VisibleOperands>> {
+) -> Result<Instruction<VisibleOperands>> {
     // validate_code_ptr covers the maximum possible slice length up front so we don't
     // need to re-check inside the loop. Any shorter slice with the same base is also valid.
-    validate_code_ptr(base, MAX_X86_64_INSTR_LEN)
-        .context("instruction address is invalid for incremental decode")?;
+    validate_code_ptr(base, MAX_X86_64_INSTR_LEN)?;
 
     for len in 1..=MAX_X86_64_INSTR_LEN {
         let buf = unsafe { slice::from_raw_parts(base, len) };
@@ -55,16 +54,18 @@ unsafe fn decode_one_instruction(
             // zydis reports Status::NoMoreData (truncated input) as Ok(None) — extend and retry.
             Ok(None) => continue,
             Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "zydis decode error at {base:p} with {len} bytes: {e:?}"
-                ));
+                return Err(HookError::Decode {
+                    address: base as usize,
+                    detail: format!("zydis decode error with {len} bytes: {e:?}"),
+                });
             }
         }
     }
 
-    Err(anyhow::anyhow!(
-        "no complete instruction within {MAX_X86_64_INSTR_LEN} bytes at {base:p}"
-    ))
+    Err(HookError::Decode {
+        address: base as usize,
+        detail: format!("no complete instruction within {MAX_X86_64_INSTR_LEN} bytes"),
+    })
 }
 
 pub struct HookPrepareResult {
@@ -82,7 +83,7 @@ const JMP_STUB: [u8; 6] = [
 fn get_original_instructions(
     target_address: *const u8,
     hook_len: usize,
-) -> anyhow::Result<(Vec<Instruction<VisibleOperands>>, usize)> {
+) -> Result<(Vec<Instruction<VisibleOperands>>, usize)> {
     // x86 instruction size isn't fixed and we could only be partially replacing an instruction.
     // Decode full instructions incrementally, starting at the target and walking forward
     // until we've covered enough bytes to fit the hook stub. Only reads as many bytes as
@@ -99,14 +100,14 @@ fn get_original_instructions(
     let mut offset: usize = 0;
 
     while offset < hook_len {
-        let instr_ptr = (target_address as usize)
-            .checked_add(offset)
-            .with_context(|| {
-                format!("target {target_address:p} + offset {offset} overflows the address space")
-            })? as *const u8;
-        let instr = unsafe { decode_one_instruction(&decoder, instr_ptr) }.with_context(|| {
-            format!("failed to decode instruction at offset {offset} from {target_address:p}")
-        })?;
+        let instr_ptr =
+            (target_address as usize)
+                .checked_add(offset)
+                .ok_or(HookError::InvalidCodeRange {
+                    address: target_address as usize,
+                    kind: CodeRangeError::AddressOverflow,
+                })? as *const u8;
+        let instr = unsafe { decode_one_instruction(&decoder, instr_ptr) }?;
         log::trace!("decoded instruction at offset {offset}: {instr}");
         offset += instr.length as usize;
         let mnemonic = instr.mnemonic;
@@ -118,12 +119,12 @@ fn get_original_instructions(
         // after the function (padding, another symbol) and then overwrite them when
         // the JMP stub is written.
         if offset < hook_len && is_flow_terminator(mnemonic) {
-            anyhow::bail!(
-                "target function at {target_address:p} is too short to hook: hit {mnemonic:?} \
-                 after {offset} bytes but need at least {hook_len}. Inline hooking requires the \
-                 target's prologue to have at least {hook_len} bytes of non-terminating \
-                 instructions before any ret/jmp/ud2."
-            );
+            return Err(HookError::PrologueTooShort {
+                address: target_address as usize,
+                mnemonic: format!("{mnemonic:?}"),
+                covered: offset,
+                needed: hook_len,
+            });
         }
     }
 
@@ -135,38 +136,36 @@ fn generate_trampoline(
     target_address: *const u8,
     instructions: Vec<Instruction<VisibleOperands>>,
     offset: usize,
-) -> anyhow::Result<(*const u8, usize, usize)> {
+) -> Result<(*const u8, usize, usize)> {
     // Verify none of the displaced instructions use RIP-relative addressing
     for instr in &instructions {
-        anyhow::ensure!(
-            !instr
-                .attributes
-                .contains(zydis::InstructionAttributes::IS_RELATIVE),
-            "instruction '{instr}' uses RIP-relative addressing which cannot be relocated"
-        );
+        if instr
+            .attributes
+            .contains(zydis::InstructionAttributes::IS_RELATIVE)
+        {
+            return Err(HookError::NotRelocatable(format!("{instr}")));
+        }
     }
 
     // Create a u8 vector from the original bytes that we can append the jmp back to
-    validate_code_ptr(target_address, offset)
-        .context("target address is invalid for trampoline copy")?;
+    validate_code_ptr(target_address, offset)?;
     let src = unsafe { slice::from_raw_parts(target_address, offset) };
     let mut src = src.to_vec();
 
     // Append the jump back to the original function (past the hook).
     // checked_add guards the same usize-overflow case as the decode loop.
-    let return_address = (target_address as usize)
-        .checked_add(offset)
-        .with_context(|| {
-            format!(
-                "trampoline return address {target_address:p} + {offset} overflows the address space"
-            )
-        })? as *const u8;
+    let return_address =
+        (target_address as usize)
+            .checked_add(offset)
+            .ok_or(HookError::InvalidCodeRange {
+                address: target_address as usize,
+                kind: CodeRangeError::AddressOverflow,
+            })? as *const u8;
     src.append(&mut generate_abs_jmp(return_address));
 
     // Allocate executable memory for the trampoline and copy the bytes into it
     let trampoline_size = src.len();
-    let trampoline_ptr = os::alloc_executable(&src)
-        .context("failed to allocate executable memory for trampoline")?;
+    let trampoline_ptr = os::alloc_executable(&src)?;
 
     Ok((trampoline_ptr, offset, trampoline_size))
 }
@@ -186,17 +185,15 @@ pub fn generate_abs_jmp(destination_address: *const u8) -> Vec<u8> {
 pub fn prepare_inline_hook(
     target_address: *const u8,
     detour_address: *const u8,
-) -> anyhow::Result<HookPrepareResult> {
+) -> Result<HookPrepareResult> {
     let hook_bytes = generate_abs_jmp(detour_address);
 
     // Get all of the original instructions we need to move to make room for our hook
-    let (orig_instructions, offset) = get_original_instructions(target_address, hook_bytes.len())
-        .context("failed to get original instructions")?;
+    let (orig_instructions, offset) = get_original_instructions(target_address, hook_bytes.len())?;
 
     // Place the original instructions in a new memory segment and fix them up if they're RIP relative
     let (trampoline_address, overwrite_size, trampoline_size) =
-        generate_trampoline(target_address, orig_instructions, offset)
-            .context("failed to create trampoline")?;
+        generate_trampoline(target_address, orig_instructions, offset)?;
 
     log::debug!("trampoline placed @ {trampoline_address:p} (overwrite_size={overwrite_size})");
 

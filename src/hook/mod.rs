@@ -1,6 +1,7 @@
 mod arch;
+mod error;
 mod os;
-use anyhow::Context;
+pub use error::{CodeRangeError, HookError, Result};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::copy_nonoverlapping;
@@ -22,9 +23,8 @@ impl PermissionGuard {
     /// # Safety
     /// `address` must be a valid pointer into executable code memory, and
     /// `[address, address + len)` must lie within a single allocation.
-    unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<Self> {
-        let original_flags = unsafe { os::make_writable(address, len) }
-            .context("failed to make destination writable")?;
+    unsafe fn make_writable(address: *mut u8, len: usize) -> Result<Self> {
+        let original_flags = unsafe { os::make_writable(address, len) }?;
         Ok(PermissionGuard {
             address,
             len,
@@ -34,7 +34,7 @@ impl PermissionGuard {
 
     /// Restore permissions explicitly, consuming the guard and returning any error.
     /// Prefer this over letting Drop run so restore failures can be observed by the caller.
-    fn restore(self) -> anyhow::Result<()> {
+    fn restore(self) -> Result<()> {
         let result =
             unsafe { os::restore_permissions(self.address, self.len, self.original_flags) };
         // Prevent Drop from restoring a second time.
@@ -61,19 +61,33 @@ impl Drop for PermissionGuard {
 /// Does not verify the memory is actually readable — that is impossible without a SIGSEGV
 /// handler — but rejects the obvious garbage (null, zero-length, overflow) so bad input
 /// produces a clean error rather than UB.
-pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> anyhow::Result<()> {
-    anyhow::ensure!(!ptr.is_null(), "code pointer is null");
-    anyhow::ensure!(len > 0, "code range has zero length");
-    anyhow::ensure!(
-        (ptr as usize).checked_add(len).is_some(),
-        "code range {:p}+{len} overflows the address space",
-        ptr
-    );
+pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
+    let address = ptr as usize;
+    if ptr.is_null() {
+        return Err(HookError::InvalidCodeRange {
+            address,
+            kind: CodeRangeError::Null,
+        });
+    }
+    if len == 0 {
+        return Err(HookError::InvalidCodeRange {
+            address,
+            kind: CodeRangeError::ZeroLength,
+        });
+    }
+    if address.checked_add(len).is_none() {
+        return Err(HookError::InvalidCodeRange {
+            address,
+            kind: CodeRangeError::AddressOverflow,
+        });
+    }
     // slice::from_raw_parts requires total size <= isize::MAX.
-    anyhow::ensure!(
-        len <= isize::MAX as usize,
-        "code range length {len} exceeds isize::MAX"
-    );
+    if len > isize::MAX as usize {
+        return Err(HookError::InvalidCodeRange {
+            address,
+            kind: CodeRangeError::LengthExceedsIsizeMax,
+        });
+    }
     Ok(())
 }
 
@@ -182,7 +196,7 @@ impl InlineHook {
     /// Returns `Err` if symbol lookup fails, the target's prologue can't be safely
     /// hooked (too short, RIP-relative instructions, unmapped pages), executable
     /// memory for the trampoline can't be allocated, or writing the hook stub fails.
-    pub unsafe fn install(name: &str, detour: *const u8) -> anyhow::Result<Self> {
+    pub unsafe fn install(name: &str, detour: *const u8) -> Result<Self> {
         let target = resolve_symbol(name)?;
         unsafe { Self::install_at(name, target, detour) }
     }
@@ -207,18 +221,12 @@ impl InlineHook {
     /// Returns `Err` if the target's prologue can't be safely hooked (too short,
     /// RIP-relative instructions, unmapped pages), executable memory for the trampoline
     /// can't be allocated, or writing the hook stub fails.
-    pub unsafe fn install_at(
-        name: &str,
-        target: *mut u8,
-        detour: *const u8,
-    ) -> anyhow::Result<Self> {
+    pub unsafe fn install_at(name: &str, target: *mut u8, detour: *const u8) -> Result<Self> {
         // Prepare the hook: decode instructions, build trampoline, generate JMP bytes.
         // prepare_inline_hook only reads from the target (R|X is sufficient) and allocates
         // its own executable memory for the trampoline — no write to target yet,
         // so no PermissionGuard is needed here. write_code() below handles its own W toggle.
-        let prepared = arch::prepare_inline_hook(target, detour)
-            .context("arch-specific hook preparation failed")
-            .with_context(|| format!("failed to install hook on {name}"))?;
+        let prepared = arch::prepare_inline_hook(target, detour)?;
 
         // Construct with installed = false so Drop's fallback branch frees the trampoline
         // if write_code fails below. `uninstall()` is only reachable once `installed = true`.
@@ -233,9 +241,7 @@ impl InlineHook {
             overwrite_size: prepared.overwrite_size,
         };
 
-        write_code(target, &prepared.hook_bytes)
-            .context("failed to write hook bytes to target")
-            .with_context(|| format!("failed to install hook on {name}"))?;
+        write_code(target, &prepared.hook_bytes)?;
 
         log::debug!("installed hook for '{name}' at {target:p} -> {detour:p}");
 
@@ -269,13 +275,8 @@ impl InlineHook {
     /// # Errors
     /// Returns `Err` if the module isn't loaded, the export isn't found, or
     /// any of the install-path errors from [`Self::install_at`].
-    pub unsafe fn install_at_export(
-        module: &str,
-        export: &str,
-        detour: *const u8,
-    ) -> anyhow::Result<Self> {
-        let target = os::resolve_export_in(module, export)
-            .with_context(|| format!("failed to resolve '{module}!{export}'"))?;
+    pub unsafe fn install_at_export(module: &str, export: &str, detour: *const u8) -> Result<Self> {
+        let target = os::resolve_export_in(module, export)?;
         let name = format!("{module}!{export}");
         unsafe { Self::install_at(&name, target, detour) }
     }
@@ -320,12 +321,17 @@ impl InlineHook {
     ///
     /// Performs a non-atomic ~14-byte write to the target prologue. See [`InlineHook`]'s
     /// threading notes — this write races with any thread currently executing the target.
-    pub fn enable(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.installed, "cannot enable a hook that is not installed");
-        anyhow::ensure!(!self.active, "hook is already enabled");
+    pub fn enable(&mut self) -> Result<()> {
+        if !self.installed {
+            return Err(HookError::InvalidState(
+                "cannot enable a hook that is not installed",
+            ));
+        }
+        if self.active {
+            return Err(HookError::InvalidState("hook is already enabled"));
+        }
         let patch = arch::generate_abs_jmp(self.detour_address);
-        write_code(self.target_address, &patch)
-            .context("failed to update inline hook for enable")?;
+        write_code(self.target_address, &patch)?;
         self.active = true;
         Ok(())
     }
@@ -334,15 +340,17 @@ impl InlineHook {
     ///
     /// Performs a non-atomic ~14-byte write to the target prologue. See [`InlineHook`]'s
     /// threading notes — this write races with any thread currently executing the target.
-    pub fn disable(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.installed,
-            "cannot disable a hook that is not installed"
-        );
-        anyhow::ensure!(self.active, "hook is already disabled");
+    pub fn disable(&mut self) -> Result<()> {
+        if !self.installed {
+            return Err(HookError::InvalidState(
+                "cannot disable a hook that is not installed",
+            ));
+        }
+        if !self.active {
+            return Err(HookError::InvalidState("hook is already disabled"));
+        }
         let patch = arch::generate_abs_jmp(self.trampoline_address);
-        write_code(self.target_address, &patch)
-            .context("failed to update inline hook for disable")?;
+        write_code(self.target_address, &patch)?;
         self.active = false;
         Ok(())
     }
@@ -352,15 +360,15 @@ impl InlineHook {
     /// Performs a non-atomic write to the target prologue and a `munmap` of the trampoline.
     /// See [`InlineHook`]'s threading notes — must not run concurrently with other threads
     /// executing the target or with any other hook operation.
-    pub fn uninstall(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.installed,
-            "Cannot uninstall a hook that is not installed"
-        );
+    pub fn uninstall(&mut self) -> Result<()> {
+        if !self.installed {
+            return Err(HookError::InvalidState(
+                "cannot uninstall a hook that is not installed",
+            ));
+        }
 
         // Copy original bytes out of the trampoline before we free it.
-        validate_code_ptr(self.trampoline_address, self.overwrite_size)
-            .context("trampoline pointer is invalid")?;
+        validate_code_ptr(self.trampoline_address, self.overwrite_size)?;
         let original_bytes =
             unsafe { std::slice::from_raw_parts(self.trampoline_address, self.overwrite_size) }
                 .to_vec();
@@ -377,8 +385,7 @@ impl InlineHook {
         // (target -> trampoline -> original code) which is safe — the trampoline is kept
         // alive so the program continues to work correctly. If disable also failed above,
         // the target still points at the detour, which is at least a valid function.
-        write_code(self.target_address, &original_bytes)
-            .context("failed to write original bytes back to target")?;
+        write_code(self.target_address, &original_bytes)?;
 
         // Consume the trampoline fields *before* the free syscall. If `free_executable`
         // fails, the OS mapping may or may not have actually been released — we can't
@@ -389,8 +396,7 @@ impl InlineHook {
         let trampoline_size = std::mem::replace(&mut self.trampoline_size, 0);
         self.installed = false;
 
-        unsafe { os::free_executable(trampoline_addr, trampoline_size) }
-            .context("failed to free trampoline memory")?;
+        unsafe { os::free_executable(trampoline_addr, trampoline_size) }?;
 
         Ok(())
     }
@@ -425,9 +431,14 @@ impl Drop for InlineHook {
             );
         }
 
-        // Free the trampoline if it wasn't already freed by uninstall (e.g. if the hook
-        // was never fully installed but the trampoline was allocated).
-        if !self.trampoline_address.is_null() && self.trampoline_size > 0 {
+        // Free the trampoline only if the target is no longer patched to jump into it.
+        // If `installed` is still true here, the uninstall() above failed to restore the
+        // original prologue: the target still holds a JMP into the trampoline, so freeing
+        // it would turn the documented safe-disabled state into a jump to unmapped memory
+        // on the next call. Leak the mapping instead — a small, bounded leak beats a
+        // guaranteed fault. When the hook was never fully installed (or uninstall()
+        // succeeded), `installed` is false and this correctly reclaims the trampoline.
+        if !self.installed && !self.trampoline_address.is_null() && self.trampoline_size > 0 {
             unsafe {
                 if let Err(e) =
                     os::free_executable(self.trampoline_address as *mut u8, self.trampoline_size)
@@ -453,8 +464,8 @@ impl Drop for InlineHook {
 /// A post-copy permission restore failure does **not** fail the call:
 /// `copy_nonoverlapping` is infallible, so by the time restore runs the write is
 /// already committed and the hook state is correct.
-fn write_code(dest: *mut u8, src: &[u8]) -> anyhow::Result<()> {
-    validate_code_ptr(dest, src.len()).context("write_code target is invalid")?;
+fn write_code(dest: *mut u8, src: &[u8]) -> Result<()> {
+    validate_code_ptr(dest, src.len())?;
     let guard = unsafe { PermissionGuard::make_writable(dest, src.len()) }?;
     unsafe {
         copy_nonoverlapping(src.as_ptr(), dest, src.len());
@@ -475,9 +486,8 @@ fn write_code(dest: *mut u8, src: &[u8]) -> anyhow::Result<()> {
 /// # Errors
 /// Returns `Err` if the symbol is not found in the main module or if `func_name`
 /// contains an interior null byte (can't be converted to a C string).
-pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
-    let func_addr =
-        os::resolve_symbol(func_name).context(format!("failed to resolve symbol '{func_name}'"))?;
+pub fn resolve_symbol(func_name: &str) -> Result<*mut u8> {
+    let func_addr = os::resolve_symbol(func_name)?;
     log::debug!("resolved symbol '{func_name}' @ {func_addr:p}");
     Ok(func_addr)
 }
@@ -500,7 +510,7 @@ pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
 /// # Errors
 /// Returns `Err` if the module isn't loaded, the export isn't found in that
 /// module, or the export name contains an interior null byte.
-pub fn resolve_export_in(module: &str, export: &str) -> anyhow::Result<*mut u8> {
+pub fn resolve_export_in(module: &str, export: &str) -> Result<*mut u8> {
     os::resolve_export_in(module, export)
 }
 
@@ -654,7 +664,7 @@ impl<F: Copy> TypedHook<F> {
     ///
     /// # Errors
     /// Same as [`InlineHook::install_at`].
-    pub unsafe fn install(name: &str, target: F, detour: F) -> anyhow::Result<Self> {
+    pub unsafe fn install(name: &str, target: F, detour: F) -> Result<Self> {
         Self::assert_f_is_pointer_sized();
         let target_ptr = unsafe { std::mem::transmute_copy::<F, *mut u8>(&target) };
         unsafe { Self::install_at_raw(name, target_ptr, detour) }
@@ -674,7 +684,7 @@ impl<F: Copy> TypedHook<F> {
     ///
     /// # Errors
     /// Same as [`InlineHook::install_at`].
-    pub unsafe fn install_at_raw(name: &str, target: *mut u8, detour: F) -> anyhow::Result<Self> {
+    pub unsafe fn install_at_raw(name: &str, target: *mut u8, detour: F) -> Result<Self> {
         Self::assert_f_is_pointer_sized();
         let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
         let inner = unsafe { InlineHook::install_at(name, target, detour_ptr) }?;
@@ -700,10 +710,9 @@ impl<F: Copy> TypedHook<F> {
     /// # Errors
     /// Returns `Err` if the module isn't loaded, the export isn't found, or any of
     /// the install-path errors from [`InlineHook::install_at`].
-    pub unsafe fn install_at_export(module: &str, export: &str, detour: F) -> anyhow::Result<Self> {
+    pub unsafe fn install_at_export(module: &str, export: &str, detour: F) -> Result<Self> {
         Self::assert_f_is_pointer_sized();
-        let target = os::resolve_export_in(module, export)
-            .with_context(|| format!("failed to resolve '{module}!{export}'"))?;
+        let target = os::resolve_export_in(module, export)?;
         let name = format!("{module}!{export}");
         unsafe { Self::install_at_raw(&name, target, detour) }
     }
@@ -727,10 +736,9 @@ impl<F: Copy> TypedHook<F> {
         name: &str,
         target: F,
         detour: F,
-    ) -> anyhow::Result<&'static Self> {
+    ) -> Result<&'static Self> {
         let hook = unsafe { Self::install(name, target, detour) }?;
-        slot.set(hook)
-            .map_err(|_| anyhow::anyhow!("hook slot already initialized"))?;
+        slot.set(hook).map_err(|_| HookError::SlotInitialized)?;
         Ok(slot.get().expect("slot was just set"))
     }
 
@@ -749,10 +757,9 @@ impl<F: Copy> TypedHook<F> {
         module: &str,
         export: &str,
         detour: F,
-    ) -> anyhow::Result<&'static Self> {
+    ) -> Result<&'static Self> {
         let hook = unsafe { Self::install_at_export(module, export, detour) }?;
-        slot.set(hook)
-            .map_err(|_| anyhow::anyhow!("hook slot already initialized"))?;
+        slot.set(hook).map_err(|_| HookError::SlotInitialized)?;
         Ok(slot.get().expect("slot was just set"))
     }
 
@@ -791,17 +798,17 @@ impl<F: Copy> TypedHook<F> {
     }
 
     /// See [`InlineHook::enable`].
-    pub fn enable(&mut self) -> anyhow::Result<()> {
+    pub fn enable(&mut self) -> Result<()> {
         self.inner.enable()
     }
 
     /// See [`InlineHook::disable`].
-    pub fn disable(&mut self) -> anyhow::Result<()> {
+    pub fn disable(&mut self) -> Result<()> {
         self.inner.disable()
     }
 
     /// See [`InlineHook::uninstall`].
-    pub fn uninstall(&mut self) -> anyhow::Result<()> {
+    pub fn uninstall(&mut self) -> Result<()> {
         self.inner.uninstall()
     }
 
@@ -820,5 +827,102 @@ impl<F: Copy> TypedHook<F> {
     /// Escape hatch: access the underlying untyped [`InlineHook`].
     pub fn as_inner(&self) -> &InlineHook {
         &self.inner
+    }
+}
+
+#[cfg(all(test, unix))]
+mod drop_tests {
+    use super::*;
+
+    // Probe whether every page in [addr, addr + len) is currently mapped. mincore walks
+    // the VMAs and returns ENOMEM if any page in the range is unmapped, without touching
+    // the pages — a UB-free "is this still mapped?" check.
+    fn is_mapped(addr: *const u8, len: usize) -> bool {
+        let mut residency = vec![0u8; len.div_ceil(4096)];
+        let ret = unsafe { libc::mincore(addr as *mut _, len, residency.as_mut_ptr().cast()) };
+        ret == 0
+    }
+
+    fn map_page() -> (*mut u8, usize) {
+        let len = 4096;
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED, "mmap failed");
+        (p as *mut u8, len)
+    }
+
+    /// Regression test for the `Drop`-frees-trampoline-while-target-points-at-it bug.
+    ///
+    /// If `uninstall()` fails to restore the original prologue during `Drop`, the target
+    /// still holds a JMP into the trampoline. `Drop` must leak the trampoline rather than
+    /// free it — freeing it would leave the target jumping into unmapped memory and crash
+    /// on the next call. We force the restore to fail by pointing `target_address` at an
+    /// unmapped page, so the restoring `mprotect` fails with ENOMEM and `installed` stays
+    /// true. Before the fix, `Drop` unconditionally `munmap`'d the trampoline here.
+    #[test]
+    fn drop_leaks_trampoline_when_restore_fails() {
+        // A live trampoline mapping we can probe after Drop.
+        let (tramp, tramp_len) = map_page();
+        // A page we immediately unmap, yielding a reliably-unmapped target address.
+        let (target, target_len) = map_page();
+        assert_eq!(unsafe { libc::munmap(target.cast(), target_len) }, 0);
+
+        {
+            let hook = InlineHook {
+                function_name: "regression".to_string(),
+                installed: true,
+                active: false, // skip disable() so uninstall() goes straight to the restore
+                overwrite_size: 14,
+                target_address: target, // unmapped -> restore's mprotect fails, installed stays true
+                detour_address: std::ptr::null(),
+                trampoline_address: tramp,
+                trampoline_size: tramp_len,
+            };
+            drop(hook);
+        }
+
+        assert!(
+            is_mapped(tramp, tramp_len),
+            "trampoline was freed despite the target still pointing into it"
+        );
+
+        // Reclaim the intentionally-leaked mapping so the test process stays clean.
+        unsafe { libc::munmap(tramp.cast(), tramp_len) };
+    }
+}
+
+#[cfg(test)]
+mod code_range_tests {
+    use super::*;
+
+    // Each rejected pointer/length maps to a distinct, matchable CodeRangeError kind —
+    // the whole reason it's a nested enum rather than an opaque string.
+    #[test]
+    fn validate_code_ptr_reports_matchable_kinds() {
+        let cases: [(*const u8, usize, CodeRangeError); 4] = [
+            (std::ptr::null(), 8, CodeRangeError::Null),
+            (0x1000 as *const u8, 0, CodeRangeError::ZeroLength),
+            (usize::MAX as *const u8, 8, CodeRangeError::AddressOverflow),
+            (
+                0x1000 as *const u8,
+                (isize::MAX as usize) + 1,
+                CodeRangeError::LengthExceedsIsizeMax,
+            ),
+        ];
+
+        for (ptr, len, expected) in cases {
+            match validate_code_ptr(ptr, len) {
+                Err(HookError::InvalidCodeRange { kind, .. }) => assert_eq!(kind, expected),
+                other => panic!("expected InvalidCodeRange({expected:?}), got {other:?}"),
+            }
+        }
     }
 }

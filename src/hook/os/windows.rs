@@ -1,6 +1,5 @@
 use super::common::page_aligned_range;
-use anyhow::{Context, anyhow};
-use windows_sys::Win32::Foundation::GetLastError;
+use crate::hook::error::{HookError, Result};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -12,14 +11,15 @@ use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 /// `GetSystemInfo` is infallible per the Win32 contract; we still sanity-check
 /// the returned size is a positive power of two because `page_aligned_range`
 /// requires it for the bitmask to be correct.
-pub fn page_size() -> anyhow::Result<usize> {
+pub fn page_size() -> Result<usize> {
     let mut info = SYSTEM_INFO::default();
     unsafe { GetSystemInfo(&mut info) };
     let page_len = info.dwPageSize as usize;
-    anyhow::ensure!(
-        page_len > 0 && page_len.is_power_of_two(),
-        "GetSystemInfo returned invalid page size: {page_len}"
-    );
+    if page_len == 0 || !page_len.is_power_of_two() {
+        return Err(HookError::Internal(
+            "GetSystemInfo returned a page size that is not a positive power of two",
+        ));
+    }
     Ok(page_len)
 }
 
@@ -35,9 +35,9 @@ pub fn page_size() -> anyhow::Result<usize> {
 ///
 /// # Safety
 /// `address` must be a valid pointer into executable code memory.
-pub unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<i32> {
+pub unsafe fn make_writable(address: *mut u8, len: usize) -> Result<i32> {
     let original_flags = PAGE_EXECUTE_READ as i32;
-    let page_len = page_size().context("failed to query system page size")?;
+    let page_len = page_size()?;
     let (page_ptr, total_len) = page_aligned_range(address, len, page_len)?;
 
     let mut old_flags: PAGE_PROTECTION_FLAGS = 0;
@@ -50,10 +50,7 @@ pub unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<i32>
         )
     };
     if ok == 0 {
-        return Err(anyhow!(
-            "VirtualProtect to R|W|X failed for {total_len} bytes at {page_ptr:p}: GetLastError {}",
-            unsafe { GetLastError() }
-        ));
+        return Err(HookError::os("VirtualProtect (make writable)"));
     }
     Ok(original_flags)
 }
@@ -62,17 +59,14 @@ pub unsafe fn make_writable(address: *mut u8, len: usize) -> anyhow::Result<i32>
 ///
 /// # Safety
 /// `address` must be a valid pointer.
-pub unsafe fn restore_permissions(address: *mut u8, len: usize, flags: i32) -> anyhow::Result<()> {
-    let page_len = page_size().context("failed to query system page size")?;
+pub unsafe fn restore_permissions(address: *mut u8, len: usize, flags: i32) -> Result<()> {
+    let page_len = page_size()?;
     let (page_ptr, total_len) = page_aligned_range(address, len, page_len)?;
 
     let mut old_flags: PAGE_PROTECTION_FLAGS = 0;
     let ok = unsafe { VirtualProtect(page_ptr.cast(), total_len, flags as u32, &mut old_flags) };
     if ok == 0 {
-        return Err(anyhow!(
-            "VirtualProtect restore failed for {total_len} bytes at {page_ptr:p}: GetLastError {}",
-            unsafe { GetLastError() }
-        ));
+        return Err(HookError::os("VirtualProtect (restore)"));
     }
     Ok(())
 }
@@ -83,7 +77,7 @@ pub unsafe fn restore_permissions(address: *mut u8, len: usize, flags: i32) -> a
 /// Follows W^X: allocate as `PAGE_READWRITE`, copy the bytes in, then
 /// `VirtualProtect` to `PAGE_EXECUTE_READ`. Compatible with systems that
 /// refuse simultaneous W|X mappings (CFG-strict processes, hardened configs).
-pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
+pub fn alloc_executable(data: &[u8]) -> Result<*mut u8> {
     let ptr = unsafe {
         VirtualAlloc(
             std::ptr::null(),
@@ -93,11 +87,7 @@ pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
         )
     };
     if ptr.is_null() {
-        return Err(anyhow!(
-            "VirtualAlloc failed for {} bytes: GetLastError {}",
-            data.len(),
-            unsafe { GetLastError() }
-        ));
+        return Err(HookError::os("VirtualAlloc"));
     }
     let ptr = ptr as *mut u8;
 
@@ -110,22 +100,20 @@ pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
     let mut old_flags: PAGE_PROTECTION_FLAGS = 0;
     let ok = unsafe { VirtualProtect(ptr.cast(), data.len(), PAGE_EXECUTE_READ, &mut old_flags) };
     if ok == 0 {
-        let err = unsafe { GetLastError() };
+        // Capture the VirtualProtect failure before VirtualFree clobbers the last error.
+        let err = HookError::os("VirtualProtect (R|X downgrade)");
         let free_ok = unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
         if free_ok == 0 {
             // Both calls failed. Log the leak with enough detail to investigate;
             // the outer VirtualProtect error is what we propagate to the caller.
             log::error!(
                 "alloc_executable: leaking {} bytes at {ptr:p} — VirtualFree cleanup \
-                 also failed (GetLastError {free_err}) after VirtualProtect failure",
+                 also failed ({free_err}) after VirtualProtect failure",
                 data.len(),
-                free_err = unsafe { GetLastError() },
+                free_err = std::io::Error::last_os_error(),
             );
         }
-        return Err(anyhow!(
-            "VirtualProtect R|X downgrade failed for {} bytes at {ptr:p}: GetLastError {err}",
-            data.len()
-        ));
+        return Err(err);
     }
 
     Ok(ptr)
@@ -138,13 +126,10 @@ pub fn alloc_executable(data: &[u8]) -> anyhow::Result<*mut u8> {
 ///
 /// # Safety
 /// `ptr` must have been returned by `alloc_executable` and must not be used after this call.
-pub unsafe fn free_executable(ptr: *mut u8, _len: usize) -> anyhow::Result<()> {
+pub unsafe fn free_executable(ptr: *mut u8, _len: usize) -> Result<()> {
     let ok = unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
     if ok == 0 {
-        return Err(anyhow!(
-            "VirtualFree failed for {ptr:p}: GetLastError {}",
-            unsafe { GetLastError() }
-        ));
+        return Err(HookError::os("VirtualFree"));
     }
     Ok(())
 }
@@ -153,22 +138,23 @@ pub unsafe fn free_executable(ptr: *mut u8, _len: usize) -> anyhow::Result<()> {
 /// `GetProcAddress(GetModuleHandle(NULL), name)`). To hook a symbol in a specific
 /// DLL, use `InlineHook::install_at` with an address obtained via manual
 /// `GetModuleHandleW` + `GetProcAddress`.
-pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
+pub fn resolve_symbol(func_name: &str) -> Result<*mut u8> {
     let lib = libloading::os::windows::Library::this()
-        .context("failed to get current process module handle")?;
+        .map_err(|_| HookError::os("GetModuleHandleExW"))?;
 
-    let c_string_name =
-        std::ffi::CString::new(func_name).context("failed to create CString from function name")?;
+    let c_string_name = std::ffi::CString::new(func_name)
+        .map_err(|_| HookError::InvalidName(func_name.to_string()))?;
     let c_string_name = c_string_name.as_bytes_with_nul();
 
     // FARPROC is Option<unsafe extern "system" fn() -> isize>; None means the symbol
     // isn't exported. `into_raw` hands us that Option directly so we can distinguish
     // "not found" cleanly from any other load error.
-    let sym: libloading::os::windows::Symbol<unsafe extern "system" fn() -> isize> =
-        unsafe { lib.get(c_string_name).context("failed to find symbol")? };
+    let sym: libloading::os::windows::Symbol<unsafe extern "system" fn() -> isize> = unsafe {
+        lib.get(c_string_name)
+            .map_err(|_| HookError::SymbolNotFound(func_name.to_string()))?
+    };
     let farproc = sym.into_raw();
-    let func_addr =
-        farproc.with_context(|| format!("GetProcAddress returned null for '{func_name}'"))?;
+    let func_addr = farproc.ok_or_else(|| HookError::SymbolNotFound(func_name.to_string()))?;
 
     // Function pointer → raw pointer. Route through usize to stay on the supported
     // cast path (Rust permits `fn as usize` and `usize as *mut _`).
@@ -182,28 +168,23 @@ pub fn resolve_symbol(func_name: &str) -> anyhow::Result<*mut u8> {
 /// not `LoadLibrary` — auto-loading inside a DllMain context risks loader-lock
 /// deadlock, and consumers typically want to hook modules that are definitely
 /// already mapped).
-pub fn resolve_export_in(module: &str, export: &str) -> anyhow::Result<*mut u8> {
+pub fn resolve_export_in(module: &str, export: &str) -> Result<*mut u8> {
     // Module names are UTF-16 on Win32; build a null-terminated wide string.
     let module_wide: Vec<u16> = module.encode_utf16().chain(std::iter::once(0)).collect();
 
     let handle = unsafe { GetModuleHandleW(module_wide.as_ptr()) };
     if handle.is_null() {
-        return Err(anyhow!(
-            "GetModuleHandleW('{module}') returned null (module not loaded): GetLastError {}",
-            unsafe { GetLastError() }
-        ));
+        return Err(HookError::ModuleNotLoaded(module.to_string()));
     }
 
     // Export names are ASCII / narrow (PCSTR). CString forbids interior nulls
     // and ensures the trailing null GetProcAddress requires.
     let export_c =
-        std::ffi::CString::new(export).context("failed to create CString from export name")?;
+        std::ffi::CString::new(export).map_err(|_| HookError::InvalidName(export.to_string()))?;
     let farproc = unsafe { GetProcAddress(handle, export_c.as_ptr().cast()) };
-    let f = farproc.with_context(|| {
-        format!(
-            "GetProcAddress('{export}') returned null in module '{module}': GetLastError {}",
-            unsafe { GetLastError() }
-        )
+    let f = farproc.ok_or_else(|| HookError::ExportNotFound {
+        module: module.to_string(),
+        export: export.to_string(),
     })?;
 
     log::debug!(

@@ -3,7 +3,7 @@
 // for every target the library supports. Each OS module supplies its own values
 // (page size, etc.) to these helpers.
 
-use anyhow::Context;
+use crate::hook::error::{CodeRangeError, HookError, Result};
 
 /// Compute the page-aligned range covering `[address, address + len)`.
 /// Returns `(first_page_start, total_length)` suitable for a single mprotect /
@@ -13,17 +13,21 @@ pub(super) fn page_aligned_range(
     address: *mut u8,
     len: usize,
     page_len: usize,
-) -> anyhow::Result<(*mut u8, usize)> {
-    anyhow::ensure!(len > 0, "page_aligned_range requires len > 0");
-    anyhow::ensure!(
-        page_len > 0 && page_len.is_power_of_two(),
-        "page_len must be a positive power of two, got {page_len}"
-    );
+) -> Result<(*mut u8, usize)> {
+    if len == 0 {
+        return Err(HookError::Internal("page_aligned_range requires len > 0"));
+    }
+    if page_len == 0 || !page_len.is_power_of_two() {
+        return Err(HookError::Internal(
+            "page size must be a positive power of two",
+        ));
+    }
 
     let start = address as usize;
-    let end = start
-        .checked_add(len)
-        .context("address range overflows while computing page bounds")?;
+    let end = start.checked_add(len).ok_or(HookError::InvalidCodeRange {
+        address: start,
+        kind: CodeRangeError::AddressOverflow,
+    })?;
 
     let mask = !(page_len - 1);
     let first_page = start & mask;

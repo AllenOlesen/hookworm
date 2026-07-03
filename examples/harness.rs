@@ -70,7 +70,7 @@ impl Report {
 
     /// Like `check`, but for steps that returned a `Result` — a failure to even
     /// perform the operation is itself a failed check.
-    fn check_ok(&mut self, label: &str, result: anyhow::Result<()>) {
+    fn check_ok(&mut self, label: &str, result: hook::Result<()>) {
         match result {
             Ok(()) => {
                 self.passed += 1;
