@@ -55,7 +55,7 @@ extern "C" fn my_detour(x: i32) -> i32 {
     x + 1000 // completely replace the original behavior
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> hook::Result<()> {
     assert_eq!(compute(5), 10);
 
     // SAFETY: `compute` is a valid function entry point with a prologue
@@ -95,7 +95,7 @@ extern "system" fn my_detour(arg: i32) -> i32 {
     arg + 1
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> hook::Result<()> {
     let _hook = unsafe {
         hook::InlineHook::install_at(
             "my_message_box",
@@ -131,7 +131,7 @@ unsafe extern "system" fn my_detour(
     0
 }
 
-fn install() -> Result<hook::TypedHook<MessageBoxWFn>, Box<dyn std::error::Error>> {
+fn install() -> hook::Result<hook::TypedHook<MessageBoxWFn>> {
     unsafe {
         hook::TypedHook::<MessageBoxWFn>::install_at_export(
             "user32.dll",
@@ -156,7 +156,7 @@ can reach; a `static OnceLock` is the canonical pattern. `install_into`
 into the slot in one call.
 
 ```rust
-use hookworm::hook::TypedHook;
+use hookworm::hook::{self, TypedHook};
 use std::sync::OnceLock;
 
 type ComputeFn = extern "C" fn(i32) -> i32;
@@ -176,7 +176,7 @@ extern "C" fn logging_detour(x: i32) -> i32 {
     result
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> hook::Result<()> {
     // SAFETY: detour signature matches target; the detour doesn't escape
     // the hook's lifetime.
     unsafe {
@@ -211,7 +211,7 @@ extern "C" fn detour() -> u64 {
     99
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> hook::Result<()> {
     // Uses dlsym under the hood. Requires -rdynamic when hooking symbols
     // defined in the main binary (already set in .cargo/config.toml).
     let _hook = unsafe {
