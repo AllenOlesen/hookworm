@@ -1,4 +1,4 @@
-use crate::hook::error::{HookError, Result};
+use crate::hook::error::{CodeRangeError, HookError, Result};
 use crate::hook::os;
 use crate::hook::validate_code_ptr;
 use std::slice;
@@ -105,7 +105,7 @@ fn get_original_instructions(
                 .checked_add(offset)
                 .ok_or(HookError::InvalidCodeRange {
                     address: target_address as usize,
-                    reason: "target + prologue offset overflows the address space",
+                    kind: CodeRangeError::AddressOverflow,
                 })? as *const u8;
         let instr = unsafe { decode_one_instruction(&decoder, instr_ptr) }?;
         log::trace!("decoded instruction at offset {offset}: {instr}");
@@ -159,7 +159,7 @@ fn generate_trampoline(
             .checked_add(offset)
             .ok_or(HookError::InvalidCodeRange {
                 address: target_address as usize,
-                reason: "trampoline return address overflows the address space",
+                kind: CodeRangeError::AddressOverflow,
             })? as *const u8;
     src.append(&mut generate_abs_jmp(return_address));
 

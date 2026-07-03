@@ -64,12 +64,12 @@ pub enum HookError {
     #[error("failed to decode instruction at {address:#x}: {detail}")]
     Decode { address: usize, detail: String },
 
-    /// A raw code pointer / range failed validation before use (null,
-    /// zero-length, or overflowing the address space).
-    #[error("invalid code range at {address:#x}: {reason}")]
+    /// A raw code pointer / range failed validation before use. Match on `kind`
+    /// to distinguish the failure modes without inspecting message text.
+    #[error("invalid code range at {address:#x}: {kind}")]
     InvalidCodeRange {
         address: usize,
-        reason: &'static str,
+        kind: CodeRangeError,
     },
 
     /// A lifecycle method was called in a state that doesn't allow it — e.g.
@@ -98,6 +98,33 @@ pub enum HookError {
     /// of two). Indicates a bug in the engine or a pathological environment.
     #[error("internal invariant violated: {0}")]
     Internal(&'static str),
+}
+
+/// The specific way a raw code pointer / range failed validation, carried by
+/// [`HookError::InvalidCodeRange`].
+///
+/// A closed, matchable category — callers can branch on the failure mode without
+/// parsing message text. `#[non_exhaustive]` — match with a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CodeRangeError {
+    /// The code pointer was null.
+    #[error("code pointer is null")]
+    Null,
+
+    /// The code range had zero length.
+    #[error("code range has zero length")]
+    ZeroLength,
+
+    /// A base address plus its length (or a derived address) overflowed the
+    /// address space.
+    #[error("address computation overflows the address space")]
+    AddressOverflow,
+
+    /// The range length exceeded `isize::MAX`, which `slice::from_raw_parts`
+    /// forbids.
+    #[error("code range length exceeds isize::MAX")]
+    LengthExceedsIsizeMax,
 }
 
 impl HookError {

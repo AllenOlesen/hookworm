@@ -1,7 +1,7 @@
 mod arch;
 mod error;
 mod os;
-pub use error::{HookError, Result};
+pub use error::{CodeRangeError, HookError, Result};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::copy_nonoverlapping;
@@ -66,26 +66,26 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
     if ptr.is_null() {
         return Err(HookError::InvalidCodeRange {
             address,
-            reason: "code pointer is null",
+            kind: CodeRangeError::Null,
         });
     }
     if len == 0 {
         return Err(HookError::InvalidCodeRange {
             address,
-            reason: "code range has zero length",
+            kind: CodeRangeError::ZeroLength,
         });
     }
     if address.checked_add(len).is_none() {
         return Err(HookError::InvalidCodeRange {
             address,
-            reason: "code range overflows the address space",
+            kind: CodeRangeError::AddressOverflow,
         });
     }
     // slice::from_raw_parts requires total size <= isize::MAX.
     if len > isize::MAX as usize {
         return Err(HookError::InvalidCodeRange {
             address,
-            reason: "code range length exceeds isize::MAX",
+            kind: CodeRangeError::LengthExceedsIsizeMax,
         });
     }
     Ok(())
@@ -896,5 +896,33 @@ mod drop_tests {
 
         // Reclaim the intentionally-leaked mapping so the test process stays clean.
         unsafe { libc::munmap(tramp.cast(), tramp_len) };
+    }
+}
+
+#[cfg(test)]
+mod code_range_tests {
+    use super::*;
+
+    // Each rejected pointer/length maps to a distinct, matchable CodeRangeError kind —
+    // the whole reason it's a nested enum rather than an opaque string.
+    #[test]
+    fn validate_code_ptr_reports_matchable_kinds() {
+        let cases: [(*const u8, usize, CodeRangeError); 4] = [
+            (std::ptr::null(), 8, CodeRangeError::Null),
+            (0x1000 as *const u8, 0, CodeRangeError::ZeroLength),
+            (usize::MAX as *const u8, 8, CodeRangeError::AddressOverflow),
+            (
+                0x1000 as *const u8,
+                (isize::MAX as usize) + 1,
+                CodeRangeError::LengthExceedsIsizeMax,
+            ),
+        ];
+
+        for (ptr, len, expected) in cases {
+            match validate_code_ptr(ptr, len) {
+                Err(HookError::InvalidCodeRange { kind, .. }) => assert_eq!(kind, expected),
+                other => panic!("expected InvalidCodeRange({expected:?}), got {other:?}"),
+            }
+        }
     }
 }

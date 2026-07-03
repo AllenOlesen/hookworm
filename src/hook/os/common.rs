@@ -3,7 +3,7 @@
 // for every target the library supports. Each OS module supplies its own values
 // (page size, etc.) to these helpers.
 
-use crate::hook::error::{HookError, Result};
+use crate::hook::error::{CodeRangeError, HookError, Result};
 
 /// Compute the page-aligned range covering `[address, address + len)`.
 /// Returns `(first_page_start, total_length)` suitable for a single mprotect /
@@ -26,7 +26,7 @@ pub(super) fn page_aligned_range(
     let start = address as usize;
     let end = start.checked_add(len).ok_or(HookError::InvalidCodeRange {
         address: start,
-        reason: "address range overflows while computing page bounds",
+        kind: CodeRangeError::AddressOverflow,
     })?;
 
     let mask = !(page_len - 1);
