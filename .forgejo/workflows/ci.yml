@@ -7,6 +7,14 @@
 # than by whatever image the runner label happens to default to. The image is
 # Debian-based, so the prerequisite step below uses apt.
 #
+# Swapping that image means checking two things the stock rust image does not
+# give you, both learned the hard way:
+#   * node must be present, because actions/checkout is a JavaScript action and
+#     act runs it inside the job container. Without it the run dies with
+#     `exec: "node": executable file not found in $PATH`.
+#   * rustfmt and clippy must be added, because the official rust images install
+#     the toolchain with --profile minimal.
+#
 # To run on a host-mode runner instead (no container engine required), drop the
 # `container:` line from each job, change `runs-on:` to that runner's label, and
 # delete the "Install build prerequisites" steps — .forgejo/preflight.sh will
@@ -54,12 +62,19 @@ jobs:
     runs-on: docker
     container: rust:1-bookworm
     steps:
-      - uses: actions/checkout@v4
-
+      # Must precede actions/checkout: that is a JavaScript action, and act
+      # executes it with `node` *inside this container*. rust:1-bookworm has no
+      # node, so without this the checkout step dies with
+      # `exec: "node": executable file not found in $PATH`.
       - name: Install build prerequisites
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake build-essential
+          apt-get install -y --no-install-recommends cmake build-essential nodejs
+          # The official rust image installs the toolchain with --profile minimal,
+          # which ships neither rustfmt nor clippy.
+          rustup component add rustfmt clippy
+
+      - uses: actions/checkout@v4
 
       - name: Preflight
         run: .forgejo/preflight.sh
@@ -80,12 +95,19 @@ jobs:
     runs-on: docker
     container: rust:1-bookworm
     steps:
-      - uses: actions/checkout@v4
-
+      # Must precede actions/checkout: that is a JavaScript action, and act
+      # executes it with `node` *inside this container*. rust:1-bookworm has no
+      # node, so without this the checkout step dies with
+      # `exec: "node": executable file not found in $PATH`.
       - name: Install build prerequisites
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake build-essential
+          apt-get install -y --no-install-recommends cmake build-essential nodejs
+          # The official rust image installs the toolchain with --profile minimal,
+          # which ships neither rustfmt nor clippy.
+          rustup component add rustfmt clippy
+
+      - uses: actions/checkout@v4
 
       - name: Preflight
         run: .forgejo/preflight.sh
@@ -127,12 +149,19 @@ jobs:
     # red in the job log, the job and the workflow stay green. Remove both
     # `continue-on-error` lines once #15 lands.
     steps:
-      - uses: actions/checkout@v4
-
+      # Must precede actions/checkout: that is a JavaScript action, and act
+      # executes it with `node` *inside this container*. rust:1-bookworm has no
+      # node, so without this the checkout step dies with
+      # `exec: "node": executable file not found in $PATH`.
       - name: Install build prerequisites
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake build-essential
+          apt-get install -y --no-install-recommends cmake build-essential nodejs
+          # The official rust image installs the toolchain with --profile minimal,
+          # which ships neither rustfmt nor clippy.
+          rustup component add rustfmt clippy
+
+      - uses: actions/checkout@v4
 
       - name: Preflight
         run: .forgejo/preflight.sh
