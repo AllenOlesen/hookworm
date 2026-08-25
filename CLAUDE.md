@@ -70,6 +70,8 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 - Keep it short — a line for a design-intent note, one or two sentences for an invariant. If it needs a paragraph, consider making the code clearer instead.
 - Doc comments (`///`, `//!`) document the item's public contract for callers, not implementation history or notes to other contributors ("fixed in this commit", "see PR #123"). That belongs in the commit message.
 - A doc comment attaches to the very next item — nothing else. Don't let one drift onto the wrong declaration.
+- This applies outside Rust too — CI configs, scripts, Dockerfiles. Don't let a comment become the permanent home for a bug's history: a short pointer (`tracked in #14`) is fine, but the error text, root-cause diagnosis, and "verified with X" investigation notes belong in the issue or commit, not a comment that outlives the fix.
+- If the same explanation applies to several spots (three near-identical CI jobs, several call sites), say it once where it's most visible and leave the rest short or silent. Don't triple a paragraph.
 
 The test: would this comment save a reader real time, even if they could eventually reconstruct it by reading the code? Keep it if yes. Cut it only if it just repeats the one line beside it.
 

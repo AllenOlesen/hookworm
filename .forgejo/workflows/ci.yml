@@ -5,37 +5,22 @@
 # These jobs target the `docker` runner and pin their own image with
 # `container: rust:1-bookworm`, so the toolchain is fixed by this file rather
 # than by whatever image the runner label happens to default to. The image is
-# Debian-based, so the prerequisite step below uses apt.
+# Debian-based (apt) and ships neither rustfmt/clippy nor node — the "Install
+# build prerequisites" step adds both before checkout, since actions/checkout
+# is a JS action that needs node to run. If checkout ever fails on a node
+# error again, check the forgejo-runner version first (older runners can't
+# copy JS actions into the container); the fallback is a plain `git clone` of
+# GITHUB_SHA from GITHUB_SERVER_URL/GITHUB_REPOSITORY, which needs no node.
 #
-# Two things the stock rust image does not give you, both learned the hard way:
-#   * rustfmt and clippy are absent — the official rust images install the
-#     toolchain with --profile minimal. The prerequisite step adds them.
-#   * node is absent, which matters because JavaScript actions are executed with
-#     `node` inside the job container.
-#
-# JavaScript actions need a runner new enough to copy them in
-# ----------------------------------------------------------
-# forgejo-runner v12.13.2 could not copy JS actions into the job container:
-#
-#   copyDir: failed to copy content to container: Error response from daemon:
-#   statat var/run/act/actions/57/2c3c...: path escapes from parent
-#
-# after which the action's entrypoint did not exist and the job died in its Post
-# step with MODULE_NOT_FOUND. v13.0.0 fixes this, so actions/checkout is used
-# normally. If CI ever fails that way again, check the runner version first
-# (`GET /api/v1/user/actions/runners` reports it) — the fallback is to replace
-# the checkout step with a plain `git clone` of GITHUB_SHA from
-# GITHUB_SERVER_URL/GITHUB_REPOSITORY, which needs no node at all.
+# cmake and a C compiler are hard requirements either way: zydis builds a
+# vendored C library through its `cmake` build-dependency, so even `cargo check`
+# needs them.
 #
 # To run on a host-mode runner instead (no container engine required), drop the
 # `container:` line from each job, change `runs-on:` to that runner's label, and
 # delete the "Install build prerequisites" steps — .forgejo/preflight.sh will
 # then check that the host already provides the toolchain and fail with an
 # actionable message if it does not.
-#
-# cmake and a C compiler are hard requirements either way: zydis builds a
-# vendored C library through its `cmake` build-dependency, so even `cargo check`
-# needs them.
 #
 # Do not set a global RUSTFLAGS here
 # ---------------------------------
@@ -51,11 +36,9 @@
 #
 # Toolchain pinning
 # -----------------
-# `rust:1-bookworm` floats to the newest stable 1.x. Combined with
-# `-D warnings`, a new Rust release can turn a fresh clippy lint into a red
-# build on a commit that changed nothing. That trade is deliberate — it surfaces
-# new lints early on a crate this small — but if the churn becomes annoying,
-# pin to an explicit version (e.g. `rust:1.90-bookworm`) and bump it manually.
+# `rust:1-bookworm` floats to the newest stable 1.x, deliberately, to surface
+# new clippy lints early. Pin to an explicit version (e.g. `rust:1.90-bookworm`)
+# if the churn becomes annoying.
 
 name: CI
 
@@ -74,16 +57,10 @@ jobs:
     runs-on: docker
     container: rust:1-bookworm
     steps:
-      # Must precede actions/checkout: that is a JavaScript action, and act
-      # executes it with `node` inside this container. The rust image has no
-      # node of its own, and without it checkout dies with
-      # `exec: "node": executable file not found in $PATH`.
       - name: Install build prerequisites
         run: |
           apt-get update
           apt-get install -y --no-install-recommends cmake build-essential nodejs
-          # The official rust image installs the toolchain with --profile minimal,
-          # which ships neither rustfmt nor clippy.
           rustup component add rustfmt clippy
 
       - uses: actions/checkout@v4
@@ -107,16 +84,10 @@ jobs:
     runs-on: docker
     container: rust:1-bookworm
     steps:
-      # Must precede actions/checkout: that is a JavaScript action, and act
-      # executes it with `node` inside this container. The rust image has no
-      # node of its own, and without it checkout dies with
-      # `exec: "node": executable file not found in $PATH`.
       - name: Install build prerequisites
         run: |
           apt-get update
           apt-get install -y --no-install-recommends cmake build-essential nodejs
-          # The official rust image installs the toolchain with --profile minimal,
-          # which ships neither rustfmt nor clippy.
           rustup component add rustfmt clippy
 
       - uses: actions/checkout@v4
@@ -127,12 +98,9 @@ jobs:
       - name: Build
         run: cargo build --all-targets
 
-      # --test-threads=1 is mandatory here, not a stylistic preference. The tests
-      # patch code pages inside the shared test-binary image; with the default
-      # thread pool, one test's permission-restoring mprotect lands between
-      # another's make_writable and its write, and the process dies with SIGSEGV
-      # in roughly one run in five. Tracked in #14 — when that race is fixed at
-      # the library level (a lock around write_code), drop this flag.
+      # --test-threads=1 is mandatory: tests patch shared code pages and race
+      # under the default thread pool (~1-in-5 SIGSEGV). Tracked in #14; drop
+      # once fixed at the library level.
       - name: Test
         run: cargo test -- --test-threads=1
 
@@ -146,31 +114,15 @@ jobs:
     name: Test (release, non-gating)
     runs-on: docker
     container: rust:1-bookworm
-    # Known broken as of 2026-08-24, tracked in #15: the test targets and the
-    # example harness are both optimizer-fragile. All twelve define_target!
-    # bodies are byte-identical so LLVM folds them into one 6-byte function that
-    # fails PrologueTooShort, and the harness's pure `compute` gets CSE'd at the
-    # call site so the detour's effect is never observed. Neither is a library
-    # bug. These steps run anyway so the breakage stays visible instead of being
-    # forgotten, but they do not gate the workflow.
-    #
-    # continue-on-error sits on the individual steps, not on the job. Job-level
-    # continue-on-error is not honoured by forgejo-runner (verified with
-    # `forgejo-runner exec`: the run still exits 1), so putting it there would
-    # make every CI run red. At step level it works: the failing step is marked
-    # red in the job log, the job and the workflow stay green. Remove both
-    # `continue-on-error` lines once #15 lands.
+    # Non-gating: release-mode optimization breaks these steps (LLVM folds/CSEs
+    # code the tests rely on being distinct), not a library bug — tracked in #15.
+    # continue-on-error is per-step, not job-level, because forgejo-runner
+    # doesn't honour the job-level flag.
     steps:
-      # Must precede actions/checkout: that is a JavaScript action, and act
-      # executes it with `node` inside this container. The rust image has no
-      # node of its own, and without it checkout dies with
-      # `exec: "node": executable file not found in $PATH`.
       - name: Install build prerequisites
         run: |
           apt-get update
           apt-get install -y --no-install-recommends cmake build-essential nodejs
-          # The official rust image installs the toolchain with --profile minimal,
-          # which ships neither rustfmt nor clippy.
           rustup component add rustfmt clippy
 
       - uses: actions/checkout@v4
