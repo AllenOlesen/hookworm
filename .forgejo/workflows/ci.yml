@@ -1,26 +1,21 @@
 # Forgejo Actions CI for hookworm.
 #
-# Runner requirements
-# -------------------
-# These jobs run directly on the runner host — there is no `container:` — so the
-# host must already provide cargo, rustc, cmake and a C compiler. The preflight
-# step in each job checks for them and fails with a clear message rather than
-# letting a missing tool surface as a confusing cargo error 40 lines later.
+# Runner
+# ------
+# These jobs target the `docker` runner and pin their own image with
+# `container: rust:1-bookworm`, so the toolchain is fixed by this file rather
+# than by whatever image the runner label happens to default to. The image is
+# Debian-based, so the prerequisite step below uses apt.
 #
-# Register a host-mode runner so `runs-on: ubuntu-latest` matches:
+# To run on a host-mode runner instead (no container engine required), drop the
+# `container:` line from each job, change `runs-on:` to that runner's label, and
+# delete the "Install build prerequisites" steps — .forgejo/preflight.sh will
+# then check that the host already provides the toolchain and fail with an
+# actionable message if it does not.
 #
-#     forgejo-runner register --no-interactive \
-#       --instance https://forgejo.example.com \
-#       --token <token from repo/org settings> \
-#       --labels ubuntu-latest:host
-#
-# To run these jobs in a container instead (hermetic, pins the toolchain, but
-# needs Docker or Podman on the runner), add `container: rust:1-bookworm` to
-# each job and swap the preflight step for:
-#
-#     - run: apt-get update && apt-get install -y --no-install-recommends cmake build-essential
-#
-# then register with `--labels ubuntu-latest:docker://rust:1-bookworm` instead.
+# cmake and a C compiler are hard requirements either way: zydis builds a
+# vendored C library through its `cmake` build-dependency, so even `cargo check`
+# needs them.
 #
 # Do not set a global RUSTFLAGS here
 # ---------------------------------
@@ -33,6 +28,14 @@
 # test_inline_hook_install_by_name fail with SymbolNotFound. Pass lint flags
 # per-command instead (`cargo clippy -- -D warnings`, and RUSTDOCFLAGS scoped
 # to the rustdoc step), never through the job environment.
+#
+# Toolchain pinning
+# -----------------
+# `rust:1-bookworm` floats to the newest stable 1.x. Combined with
+# `-D warnings`, a new Rust release can turn a fresh clippy lint into a red
+# build on a commit that changed nothing. That trade is deliberate — it surfaces
+# new lints early on a crate this small — but if the churn becomes annoying,
+# pin to an explicit version (e.g. `rust:1.90-bookworm`) and bump it manually.
 
 name: CI
 
@@ -48,9 +51,15 @@ env:
 jobs:
   lint:
     name: Lint and docs
-    runs-on: ubuntu-latest
+    runs-on: docker
+    container: rust:1-bookworm
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install build prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake build-essential
 
       - name: Preflight
         run: .forgejo/preflight.sh
@@ -68,9 +77,15 @@ jobs:
 
   test:
     name: Test (debug)
-    runs-on: ubuntu-latest
+    runs-on: docker
+    container: rust:1-bookworm
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install build prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake build-essential
 
       - name: Preflight
         run: .forgejo/preflight.sh
@@ -95,23 +110,29 @@ jobs:
 
   release:
     name: Test (release, non-gating)
-    runs-on: ubuntu-latest
+    runs-on: docker
+    container: rust:1-bookworm
     # Known broken as of 2026-08-24, tracked in #15: the test targets and the
     # example harness are both optimizer-fragile. All twelve define_target!
     # bodies are byte-identical so LLVM folds them into one 6-byte function that
     # fails PrologueTooShort, and the harness's pure `compute` gets CSE'd at the
     # call site so the detour's effect is never observed. Neither is a library
-    # bug. This job runs anyway so the breakage stays visible instead of being
-    # forgotten, but it does not gate the workflow. Remove continue-on-error
-    # once #15 lands.
+    # bug. These steps run anyway so the breakage stays visible instead of being
+    # forgotten, but they do not gate the workflow.
     #
     # continue-on-error sits on the individual steps, not on the job. Job-level
     # continue-on-error is not honoured by forgejo-runner (verified with
     # `forgejo-runner exec`: the run still exits 1), so putting it there would
     # make every CI run red. At step level it works: the failing step is marked
-    # red in the job log, the job and the workflow stay green.
+    # red in the job log, the job and the workflow stay green. Remove both
+    # `continue-on-error` lines once #15 lands.
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install build prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake build-essential
 
       - name: Preflight
         run: .forgejo/preflight.sh
