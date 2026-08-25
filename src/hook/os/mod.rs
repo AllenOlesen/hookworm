@@ -1,5 +1,3 @@
-// This module abstracts OS-specific memory operations so the hook engine stays platform-agnostic
-
 mod common;
 
 #[cfg(unix)]

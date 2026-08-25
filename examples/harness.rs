@@ -36,9 +36,10 @@ extern "C" fn replace_detour(_seed: u64) -> u64 {
     0xDEAD
 }
 
+static FORWARD_HOOK: OnceLock<TypedHook<TargetFn>> = OnceLock::new();
+
 /// Observe-and-forward detour: calls the original through the trampoline and
 /// adds 1, proving the trampoline path works from inside a detour.
-static FORWARD_HOOK: OnceLock<TypedHook<TargetFn>> = OnceLock::new();
 extern "C" fn forward_detour(seed: u64) -> u64 {
     let original = FORWARD_HOOK.get().expect("FORWARD_HOOK set").original();
     original(seed).wrapping_add(1)
