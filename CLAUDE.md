@@ -62,15 +62,16 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 
 ## 5. Comments: Why, Not What
 
-**A comment earns its place by saying something the code can't. If it doesn't, cut it.**
+**A comment earns its place by making the reader faster — either because the code can't say it, or because reading it plainly beats working it out.**
 
-- Don't restate the line below it ("increment the counter" above `i += 1`). If a comment and the code next to it say the same thing, delete the comment.
-- Do explain non-obvious invariants, safety contracts, or the reasoning behind a workaround — the things a reader can't get by just reading the code.
-- Keep it short. One or two sentences beats a paragraph; if it needs a paragraph, consider making the code clearer instead.
+- Don't restate a single line's mechanics right above it ("convert to a vector" above `.to_vec()`, "increment the counter" above `i += 1`). If a comment and the line beside it say the same narrow thing, delete the comment.
+- Do state design intent plainly, even briefly, even when a careful reader could eventually infer it from the surrounding code — a one-line "why this module/shape exists" note is worth it because it saves the inference, not because the inference is impossible.
+- Do explain non-obvious invariants, safety contracts, or the reasoning behind a workaround.
+- Keep it short — a line for a design-intent note, one or two sentences for an invariant. If it needs a paragraph, consider making the code clearer instead.
 - Doc comments (`///`, `//!`) document the item's public contract for callers, not implementation history or notes to other contributors ("fixed in this commit", "see PR #123"). That belongs in the commit message.
 - A doc comment attaches to the very next item — nothing else. Don't let one drift onto the wrong declaration.
 
-The test: delete the comment and read the code alone. If a competent reader would now be confused or misled, put it back. If not, leave it deleted.
+The test: would this comment save a reader real time, even if they could eventually reconstruct it by reading the code? Keep it if yes. Cut it only if it just repeats the one line beside it.
 
 ---
 
