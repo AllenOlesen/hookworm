@@ -20,6 +20,8 @@ struct PermissionGuard {
 }
 
 impl PermissionGuard {
+    /// Make `[address, address + len)` writable and return a guard that restores it.
+    ///
     /// # Safety
     /// `address` must be a valid pointer into executable code memory, and
     /// `[address, address + len)` must lie within a single allocation.
@@ -171,13 +173,13 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// reference between threads given the non-atomic write behavior.
 pub struct InlineHook {
     function_name: String,
-    installed: bool, // Is the original function actively patched
-    active: bool, // Is the patch on the original function directing to just resume the function, or into our destination
+    installed: bool,
+    active: bool, // true: target routed to detour. false: routed to trampoline (runs original).
     overwrite_size: usize,
-    target_address: *mut u8, // Where we are actually placing the hook and intercepting control flow
-    detour_address: *const u8, // The place the hook will jump to when active
-    trampoline_address: *const u8, // Where the replaced bytes of the function are saved + the jump to return to the original code
-    trampoline_size: usize,        // Total allocated size of the trampoline (for munmap)
+    target_address: *mut u8,
+    detour_address: *const u8,
+    trampoline_address: *const u8, // original displaced bytes + JMP back to the target
+    trampoline_size: usize,        // allocation size, needed for munmap
 }
 
 impl InlineHook {
@@ -843,14 +845,11 @@ mod drop_tests {
         (p as *mut u8, len)
     }
 
-    /// Regression test for the `Drop`-frees-trampoline-while-target-points-at-it bug.
-    ///
-    /// If `uninstall()` fails to restore the original prologue during `Drop`, the target
-    /// still holds a JMP into the trampoline. `Drop` must leak the trampoline rather than
-    /// free it — freeing it would leave the target jumping into unmapped memory and crash
-    /// on the next call. We force the restore to fail by pointing `target_address` at an
-    /// unmapped page, so the restoring `mprotect` fails with ENOMEM and `installed` stays
-    /// true. Before the fix, `Drop` unconditionally `munmap`'d the trampoline here.
+    // If `uninstall()` fails to restore the original prologue during `Drop`, the target
+    // still holds a JMP into the trampoline. `Drop` must leak the trampoline rather than
+    // free it — freeing it would leave the target jumping into unmapped memory and crash
+    // on the next call. We force the restore to fail by pointing `target_address` at an
+    // unmapped page, so the restoring `mprotect` fails with ENOMEM and `installed` stays true.
     #[test]
     fn drop_leaks_trampoline_when_restore_fails() {
         // A live trampoline mapping we can probe after Drop.

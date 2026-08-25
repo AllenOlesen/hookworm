@@ -1,4 +1,5 @@
-// This module abstracts OS-specific memory operations so the hook engine stays platform-agnostic
+// OS-specific memory operations live here, behind a uniform interface, so the
+// hook engine stays platform-agnostic.
 
 mod common;
 

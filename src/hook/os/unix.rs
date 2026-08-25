@@ -125,13 +125,12 @@ pub unsafe fn free_executable(ptr: *mut u8, len: usize) -> Result<()> {
 pub fn resolve_symbol(func_name: &str) -> Result<*mut u8> {
     let lib = libloading::os::unix::Library::this();
 
-    // Convert into a null terminated C compatible representation
     let c_string_name = std::ffi::CString::new(func_name)
         .map_err(|_| HookError::InvalidName(func_name.to_string()))?;
     let c_string_name = c_string_name.as_bytes_with_nul();
 
     let func_addr = unsafe {
-        // Note that the signature doesn't actually matter since we will never be calling this function in reality, it's just immediately converted into a raw ptr
+        // Signature is a placeholder — never called, only converted to a raw pointer.
         let func_to_hook: libloading::os::unix::Symbol<unsafe extern "C" fn()> = lib
             .get(c_string_name)
             .map_err(|_| HookError::SymbolNotFound(func_name.to_string()))?;

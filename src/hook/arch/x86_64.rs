@@ -131,7 +131,6 @@ fn generate_trampoline(
     instructions: Vec<Instruction<VisibleOperands>>,
     offset: usize,
 ) -> Result<(*const u8, usize, usize)> {
-    // Verify none of the displaced instructions use RIP-relative addressing
     for instr in &instructions {
         if instr
             .attributes
@@ -141,7 +140,6 @@ fn generate_trampoline(
         }
     }
 
-    // Create a u8 vector from the original bytes that we can append the jmp back to
     validate_code_ptr(target_address, offset)?;
     let src = unsafe { slice::from_raw_parts(target_address, offset) };
     let mut src = src.to_vec();
@@ -157,7 +155,6 @@ fn generate_trampoline(
             })? as *const u8;
     src.append(&mut generate_abs_jmp(return_address));
 
-    // Allocate executable memory for the trampoline and copy the bytes into it
     let trampoline_size = src.len();
     let trampoline_ptr = os::alloc_executable(&src)?;
 
@@ -165,10 +162,7 @@ fn generate_trampoline(
 }
 
 pub fn generate_abs_jmp(destination_address: *const u8) -> Vec<u8> {
-    // Generate the trampoline asm with the target address
     let mut generated_asm = Vec::from(JMP_STUB);
-
-    // Put the pointer value itself into the stub
     generated_asm.extend_from_slice(&(destination_address as usize).to_le_bytes());
 
     generated_asm
@@ -182,10 +176,8 @@ pub fn prepare_inline_hook(
 ) -> Result<HookPrepareResult> {
     let hook_bytes = generate_abs_jmp(detour_address);
 
-    // Get all of the original instructions we need to move to make room for our hook
     let (orig_instructions, offset) = get_original_instructions(target_address, hook_bytes.len())?;
 
-    // Place the original instructions in a new memory segment and fix them up if they're RIP relative
     let (trampoline_address, overwrite_size, trampoline_size) =
         generate_trampoline(target_address, orig_instructions, offset)?;
 

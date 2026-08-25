@@ -60,6 +60,21 @@ For multi-step tasks, state a brief plan:
 
 Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
 
+## 5. Comments: Why, Not What
+
+**A comment earns its place by making the reader faster — either because the code can't say it, or because reading it plainly beats working it out.**
+
+- Don't restate a single line's mechanics right above it ("convert to a vector" above `.to_vec()`, "increment the counter" above `i += 1`). If a comment and the line beside it say the same narrow thing, delete the comment.
+- Do state design intent plainly, even briefly, even when a careful reader could eventually infer it from the surrounding code — a one-line "why this module/shape exists" note is worth it because it saves the inference, not because the inference is impossible.
+- Do explain non-obvious invariants, safety contracts, or the reasoning behind a workaround.
+- Keep it short — a line for a design-intent note, one or two sentences for an invariant. If it needs a paragraph, consider making the code clearer instead.
+- Doc comments (`///`, `//!`) document the item's public contract for callers, not implementation history or notes to other contributors ("fixed in this commit", "see PR #123"). That belongs in the commit message.
+- A doc comment attaches to the very next item — nothing else. Don't let one drift onto the wrong declaration.
+- This applies outside Rust too — CI configs, scripts, Dockerfiles. Don't let a comment become the permanent home for a bug's history: a short pointer (`tracked in #14`) is fine, but the error text, root-cause diagnosis, and "verified with X" investigation notes belong in the issue or commit, not a comment that outlives the fix.
+- If the same explanation applies to several spots (three near-identical CI jobs, several call sites), say it once where it's most visible and leave the rest short or silent. Don't triple a paragraph.
+
+The test: would this comment save a reader real time, even if they could eventually reconstruct it by reading the code? Keep it if yes. Cut it only if it just repeats the one line beside it.
+
 ---
 
-**These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
+**These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, clarifying questions come before implementation rather than after mistakes, and comments explain why instead of restating what.
