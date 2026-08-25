@@ -7,13 +7,26 @@
 # than by whatever image the runner label happens to default to. The image is
 # Debian-based, so the prerequisite step below uses apt.
 #
-# Swapping that image means checking two things the stock rust image does not
-# give you, both learned the hard way:
-#   * node must be present, because actions/checkout is a JavaScript action and
-#     act runs it inside the job container. Without it the run dies with
-#     `exec: "node": executable file not found in $PATH`.
-#   * rustfmt and clippy must be added, because the official rust images install
-#     the toolchain with --profile minimal.
+# Two things the stock rust image does not give you, both learned the hard way:
+#   * rustfmt and clippy are absent — the official rust images install the
+#     toolchain with --profile minimal. The prerequisite step adds them.
+#   * node is absent, which matters because JavaScript actions are executed with
+#     `node` inside the job container.
+#
+# No JavaScript actions
+# ---------------------
+# These jobs use no `uses:` steps at all; checkout is a plain git clone. That is
+# not stylistic. This instance's runner fails to copy JS actions into the job
+# container:
+#
+#   copyDir: failed to copy content to container: Error response from daemon:
+#   statat var/run/act/actions/57/2c3c...: path escapes from parent
+#
+# after which the action's entrypoint does not exist and the job dies in the
+# action's Post step with MODULE_NOT_FOUND. Avoiding JS actions sidesteps that
+# and removes the need for node in the image. If the runner is later upgraded
+# and the bug goes away, `actions/checkout@v4` can come back — but it would then
+# need nodejs added to the prerequisite step, before the checkout step.
 #
 # To run on a host-mode runner instead (no container engine required), drop the
 # `container:` line from each job, change `runs-on:` to that runner's label, and
@@ -62,19 +75,35 @@ jobs:
     runs-on: docker
     container: rust:1-bookworm
     steps:
-      # Must precede actions/checkout: that is a JavaScript action, and act
-      # executes it with `node` *inside this container*. rust:1-bookworm has no
-      # node, so without this the checkout step dies with
-      # `exec: "node": executable file not found in $PATH`.
+      # Deliberately a plain git clone rather than actions/checkout. See the
+      # header: this runner cannot copy JavaScript actions into the job
+      # container. Inlined in each job because it must run before the repo
+      # (and therefore any script in it) exists.
+      - name: Checkout
+        run: |
+          set -eu
+          if [ -f Cargo.toml ]; then
+            echo "workspace already populated; skipping clone"
+          else
+            git init -q .
+            git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+            if [ -n "${CI_TOKEN:-}" ]; then
+              git config --local http.extraheader "Authorization: token ${CI_TOKEN}"
+            fi
+            git fetch -q --no-tags --depth 1 origin "${GITHUB_SHA}"
+            git checkout -q FETCH_HEAD
+          fi
+          git --no-pager log --oneline -1
+        env:
+          CI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Install build prerequisites
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake build-essential nodejs
+          apt-get install -y --no-install-recommends cmake build-essential
           # The official rust image installs the toolchain with --profile minimal,
           # which ships neither rustfmt nor clippy.
           rustup component add rustfmt clippy
-
-      - uses: actions/checkout@v4
 
       - name: Preflight
         run: .forgejo/preflight.sh
@@ -95,19 +124,35 @@ jobs:
     runs-on: docker
     container: rust:1-bookworm
     steps:
-      # Must precede actions/checkout: that is a JavaScript action, and act
-      # executes it with `node` *inside this container*. rust:1-bookworm has no
-      # node, so without this the checkout step dies with
-      # `exec: "node": executable file not found in $PATH`.
+      # Deliberately a plain git clone rather than actions/checkout. See the
+      # header: this runner cannot copy JavaScript actions into the job
+      # container. Inlined in each job because it must run before the repo
+      # (and therefore any script in it) exists.
+      - name: Checkout
+        run: |
+          set -eu
+          if [ -f Cargo.toml ]; then
+            echo "workspace already populated; skipping clone"
+          else
+            git init -q .
+            git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+            if [ -n "${CI_TOKEN:-}" ]; then
+              git config --local http.extraheader "Authorization: token ${CI_TOKEN}"
+            fi
+            git fetch -q --no-tags --depth 1 origin "${GITHUB_SHA}"
+            git checkout -q FETCH_HEAD
+          fi
+          git --no-pager log --oneline -1
+        env:
+          CI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Install build prerequisites
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake build-essential nodejs
+          apt-get install -y --no-install-recommends cmake build-essential
           # The official rust image installs the toolchain with --profile minimal,
           # which ships neither rustfmt nor clippy.
           rustup component add rustfmt clippy
-
-      - uses: actions/checkout@v4
 
       - name: Preflight
         run: .forgejo/preflight.sh
@@ -149,19 +194,35 @@ jobs:
     # red in the job log, the job and the workflow stay green. Remove both
     # `continue-on-error` lines once #15 lands.
     steps:
-      # Must precede actions/checkout: that is a JavaScript action, and act
-      # executes it with `node` *inside this container*. rust:1-bookworm has no
-      # node, so without this the checkout step dies with
-      # `exec: "node": executable file not found in $PATH`.
+      # Deliberately a plain git clone rather than actions/checkout. See the
+      # header: this runner cannot copy JavaScript actions into the job
+      # container. Inlined in each job because it must run before the repo
+      # (and therefore any script in it) exists.
+      - name: Checkout
+        run: |
+          set -eu
+          if [ -f Cargo.toml ]; then
+            echo "workspace already populated; skipping clone"
+          else
+            git init -q .
+            git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+            if [ -n "${CI_TOKEN:-}" ]; then
+              git config --local http.extraheader "Authorization: token ${CI_TOKEN}"
+            fi
+            git fetch -q --no-tags --depth 1 origin "${GITHUB_SHA}"
+            git checkout -q FETCH_HEAD
+          fi
+          git --no-pager log --oneline -1
+        env:
+          CI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Install build prerequisites
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake build-essential nodejs
+          apt-get install -y --no-install-recommends cmake build-essential
           # The official rust image installs the toolchain with --profile minimal,
           # which ships neither rustfmt nor clippy.
           rustup component add rustfmt clippy
-
-      - uses: actions/checkout@v4
 
       - name: Preflight
         run: .forgejo/preflight.sh
