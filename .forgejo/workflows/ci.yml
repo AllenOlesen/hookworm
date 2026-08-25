@@ -1,0 +1,125 @@
+# Forgejo Actions CI for hookworm.
+#
+# Runner requirements
+# -------------------
+# These jobs run directly on the runner host — there is no `container:` — so the
+# host must already provide cargo, rustc, cmake and a C compiler. The preflight
+# step in each job checks for them and fails with a clear message rather than
+# letting a missing tool surface as a confusing cargo error 40 lines later.
+#
+# Register a host-mode runner so `runs-on: ubuntu-latest` matches:
+#
+#     forgejo-runner register --no-interactive \
+#       --instance https://forgejo.example.com \
+#       --token <token from repo/org settings> \
+#       --labels ubuntu-latest:host
+#
+# To run these jobs in a container instead (hermetic, pins the toolchain, but
+# needs Docker or Podman on the runner), add `container: rust:1-bookworm` to
+# each job and swap the preflight step for:
+#
+#     - run: apt-get update && apt-get install -y --no-install-recommends cmake build-essential
+#
+# then register with `--labels ubuntu-latest:docker://rust:1-bookworm` instead.
+#
+# Do not set a global RUSTFLAGS here
+# ---------------------------------
+# `.cargo/config.toml` supplies `-C link-args=-rdynamic` through
+# `target.'cfg(target_os = "linux")'.rustflags`, which is what makes the test
+# binary's own symbols reachable via dlsym. Cargo treats the RUSTFLAGS
+# environment variable and config-file rustflags as *mutually exclusive*
+# sources, first match wins — so setting RUSTFLAGS at all silently discards
+# `-rdynamic` and makes test_resolve_symbol_returns_correct_address and
+# test_inline_hook_install_by_name fail with SymbolNotFound. Pass lint flags
+# per-command instead (`cargo clippy -- -D warnings`, and RUSTDOCFLAGS scoped
+# to the rustdoc step), never through the job environment.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Lint and docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preflight
+        run: .forgejo/preflight.sh
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rustdoc
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: Test (debug)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preflight
+        run: .forgejo/preflight.sh
+
+      - name: Build
+        run: cargo build --all-targets
+
+      # --test-threads=1 is mandatory here, not a stylistic preference. The tests
+      # patch code pages inside the shared test-binary image; with the default
+      # thread pool, one test's permission-restoring mprotect lands between
+      # another's make_writable and its write, and the process dies with SIGSEGV
+      # in roughly one run in five. Tracked in #14 — when that race is fixed at
+      # the library level (a lock around write_code), drop this flag.
+      - name: Test
+        run: cargo test -- --test-threads=1
+
+      - name: Example harness
+        run: cargo run --example harness
+
+      - name: C consumer harness
+        run: ./capi/run.sh
+
+  release:
+    name: Test (release, non-gating)
+    runs-on: ubuntu-latest
+    # Known broken as of 2026-08-24, tracked in #15: the test targets and the
+    # example harness are both optimizer-fragile. All twelve define_target!
+    # bodies are byte-identical so LLVM folds them into one 6-byte function that
+    # fails PrologueTooShort, and the harness's pure `compute` gets CSE'd at the
+    # call site so the detour's effect is never observed. Neither is a library
+    # bug. This job runs anyway so the breakage stays visible instead of being
+    # forgotten, but it does not gate the workflow. Remove continue-on-error
+    # once #15 lands.
+    #
+    # continue-on-error sits on the individual steps, not on the job. Job-level
+    # continue-on-error is not honoured by forgejo-runner (verified with
+    # `forgejo-runner exec`: the run still exits 1), so putting it there would
+    # make every CI run red. At step level it works: the failing step is marked
+    # red in the job log, the job and the workflow stay green.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preflight
+        run: .forgejo/preflight.sh
+
+      - name: Test
+        run: cargo test --release -- --test-threads=1
+        continue-on-error: true
+
+      - name: Example harness
+        run: cargo run --release --example harness
+        continue-on-error: true
