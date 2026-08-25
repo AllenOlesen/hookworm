@@ -60,6 +60,18 @@ For multi-step tasks, state a brief plan:
 
 Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
 
+## 5. Comments: Why, Not What
+
+**A comment earns its place by saying something the code can't. If it doesn't, cut it.**
+
+- Don't restate the line below it ("increment the counter" above `i += 1`). If a comment and the code next to it say the same thing, delete the comment.
+- Do explain non-obvious invariants, safety contracts, or the reasoning behind a workaround — the things a reader can't get by just reading the code.
+- Keep it short. One or two sentences beats a paragraph; if it needs a paragraph, consider making the code clearer instead.
+- Doc comments (`///`, `//!`) document the item's public contract for callers, not implementation history or notes to other contributors ("fixed in this commit", "see PR #123"). That belongs in the commit message.
+- A doc comment attaches to the very next item — nothing else. Don't let one drift onto the wrong declaration.
+
+The test: delete the comment and read the code alone. If a competent reader would now be confused or misled, put it back. If not, leave it deleted.
+
 ---
 
-**These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
+**These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, clarifying questions come before implementation rather than after mistakes, and comments explain why instead of restating what.
