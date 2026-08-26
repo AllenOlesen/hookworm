@@ -10,7 +10,7 @@
 //! Install a hook, call through the original via a typed wrapper, clean up on
 //! drop:
 //!
-//! ```ignore
+//! ```
 //! use hookworm::hook::TypedHook;
 //! use std::sync::OnceLock;
 //!

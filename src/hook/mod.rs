@@ -164,7 +164,7 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// If your application serializes all hook operations *and* can quiesce threads that
 /// may be executing the target at the moment of a patch, you can opt in with:
 ///
-/// ```ignore
+/// ```
 /// struct MyHook(hookworm::hook::InlineHook);
 /// unsafe impl Send for MyHook {}
 /// ```
@@ -582,7 +582,7 @@ where
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
 /// use std::sync::OnceLock;
 /// use hookworm::hook::TypedHook;
 ///
@@ -590,16 +590,22 @@ where
 ///
 /// static FOO_HOOK: OnceLock<TypedHook<FooFn>> = OnceLock::new();
 ///
+/// #[inline(never)]
+/// extern "C" fn real_foo(x: i32) -> i32 { x * 2 }
+///
 /// extern "C" fn my_detour(x: i32) -> i32 {
 ///     let original = FOO_HOOK.get().unwrap().original();
 ///     original(x) + 1
 /// }
 ///
 /// fn install() {
-///     let hook = unsafe { TypedHook::install("foo", real_foo, my_detour) }
+///     let hook = unsafe { TypedHook::install("foo", real_foo as FooFn, my_detour as FooFn) }
 ///         .expect("hook install failed");
 ///     FOO_HOOK.set(hook).ok();
 /// }
+///
+/// install();
+/// assert_eq!(real_foo(20), 41); // 20 * 2 + 1
 /// ```
 ///
 /// The `OnceLock` (or another static) is still needed because detours are
