@@ -458,12 +458,9 @@ impl Drop for InlineHook {
     }
 }
 
-/// Serializes all `write_code` calls process-wide. The OS page-protection toggle
-/// (`mprotect` on Unix, `VirtualProtect` on Windows — see [`os`]) operates on whole
-/// pages, so two targets sharing a page can otherwise interleave: thread A restores
-/// R|X on the shared page just as thread B's copy is landing, and B's write faults.
-/// Threading is documented as single-thread-per-hook (see [`InlineHook`]'s threading
-/// notes), which doesn't rule out two distinct hooks racing here from different threads.
+/// Serializes all `write_code` calls process-wide. The page-protection toggle (see
+/// [`os`]) operates on whole pages, so two targets sharing a page could otherwise
+/// interleave their toggles and fault mid-write.
 static WRITE_CODE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Write raw bytes to code memory.
@@ -924,11 +921,8 @@ mod code_range_tests {
 mod write_code_concurrency_tests {
     use super::*;
 
-    // Regression test for #14: write_code toggled a target's page protection with no
-    // synchronization between calls. Two targets sharing a page could interleave —
-    // thread A's restore to R|X landing between thread B's make-writable and copy —
-    // and the copy would fault. Two offsets into one allocation stand in for two
-    // targets that happen to share a page; WRITE_CODE_LOCK is what keeps this safe.
+    // Two offsets into one allocation stand in for two targets that happen to share
+    // a page, which WRITE_CODE_LOCK must keep safe under concurrent writes.
     #[test]
     fn concurrent_write_code_on_shared_page_does_not_race() {
         let page = os::alloc_executable(&[0u8; 64]).expect("failed to allocate executable page");
