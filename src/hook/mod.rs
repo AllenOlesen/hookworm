@@ -852,18 +852,21 @@ mod drop_tests {
         (p as *mut u8, len)
     }
 
+    // Above the x86-64 canonical limit (0x0000_7FFF_FFFF_FFFF) — the OS can never map
+    // anything here, so mprotect on it fails deterministically no matter what else in
+    // the process is concurrently mapping/unmapping memory.
+    const UNMAPPABLE_TARGET: *mut u8 = 0x0000_8000_0000_0000 as *mut u8;
+
     // If `uninstall()` fails to restore the original prologue during `Drop`, the target
     // still holds a JMP into the trampoline. `Drop` must leak the trampoline rather than
     // free it — freeing it would leave the target jumping into unmapped memory and crash
-    // on the next call. We force the restore to fail by pointing `target_address` at an
-    // unmapped page, so the restoring `mprotect` fails with ENOMEM and `installed` stays true.
+    // on the next call. We force the restore to fail by pointing `target_address` at
+    // UNMAPPABLE_TARGET, so the restoring `mprotect` fails with ENOMEM and `installed`
+    // stays true.
     #[test]
     fn drop_leaks_trampoline_when_restore_fails() {
         // A live trampoline mapping we can probe after Drop.
         let (tramp, tramp_len) = map_page();
-        // A page we immediately unmap, yielding a reliably-unmapped target address.
-        let (target, target_len) = map_page();
-        assert_eq!(unsafe { libc::munmap(target.cast(), target_len) }, 0);
 
         {
             let hook = InlineHook {
@@ -871,7 +874,7 @@ mod drop_tests {
                 installed: true,
                 active: false, // skip disable() so uninstall() goes straight to the restore
                 overwrite_size: 14,
-                target_address: target, // unmapped -> restore's mprotect fails, installed stays true
+                target_address: UNMAPPABLE_TARGET,
                 detour_address: std::ptr::null(),
                 trampoline_address: tramp,
                 trampoline_size: tramp_len,
