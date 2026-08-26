@@ -5,7 +5,7 @@ pub use error::{CodeRangeError, HookError, Result};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::copy_nonoverlapping;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// RAII guard that makes a code region writable and restores its original permissions on drop.
 /// If `restore()` is called explicitly, its result is returned to the caller; otherwise the
@@ -458,6 +458,13 @@ impl Drop for InlineHook {
     }
 }
 
+/// Serializes all `write_code` calls process-wide. mprotect operates on whole pages, so
+/// two targets sharing a page can otherwise interleave: thread A restores R|X on the
+/// shared page just as thread B's copy is landing, and B's write faults. Threading is
+/// documented as single-thread-per-hook (see [`InlineHook`]'s threading notes), which
+/// doesn't rule out two distinct hooks racing here from different threads.
+static WRITE_CODE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Write raw bytes to code memory.
 /// Uses a PermissionGuard to ensure the page is never left writable, even on panic or
 /// early return. The guard's Drop will restore permissions on a best-effort basis if
@@ -468,6 +475,8 @@ impl Drop for InlineHook {
 /// already committed and the hook state is correct.
 fn write_code(dest: *mut u8, src: &[u8]) -> Result<()> {
     validate_code_ptr(dest, src.len())?;
+    // Held across the full make-writable/copy/restore sequence — see WRITE_CODE_LOCK.
+    let _lock = WRITE_CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let guard = unsafe { PermissionGuard::make_writable(dest, src.len()) }?;
     unsafe {
         copy_nonoverlapping(src.as_ptr(), dest, src.len());

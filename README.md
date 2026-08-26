@@ -252,6 +252,11 @@ startup before spawning workers; tear them down after joining.
 pattern through a shared reference. The narrow invariant is documented
 in the type's rustdoc.
 
+Distinct hooks may still be installed/enabled/disabled/uninstalled
+concurrently from different threads, even when their targets share a code
+page: the underlying `mprotect` toggle is serialized process-wide, so one
+hook's write can't land on a page another hook just made read-only.
+
 ### Target function requirements
 
 - Entry point must have at least ~14 bytes of non-terminating instructions.
