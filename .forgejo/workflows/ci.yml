@@ -98,9 +98,8 @@ jobs:
       - name: Build
         run: cargo build --all-targets
 
-      # --test-threads=1 is mandatory: tests patch shared code pages and race
-      # under the default thread pool (~1-in-5 SIGSEGV). Tracked in #14; drop
-      # once fixed at the library level.
+      # --test-threads=1 is mandatory: the library mutates raw process pages, and
+      # test isolation depends on running one page mutation at a time.
       - name: Test
         run: cargo test -- --test-threads=1
 

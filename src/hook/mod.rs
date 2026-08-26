@@ -5,7 +5,7 @@ pub use error::{CodeRangeError, HookError, Result};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::copy_nonoverlapping;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// RAII guard that makes a code region writable and restores its original permissions on drop.
 /// If `restore()` is called explicitly, its result is returned to the caller; otherwise the
@@ -458,6 +458,11 @@ impl Drop for InlineHook {
     }
 }
 
+/// Serializes all `write_code` calls process-wide. The page-protection toggle (see
+/// [`os`]) operates on whole pages, so two targets sharing a page could otherwise
+/// interleave their toggles and fault mid-write.
+static WRITE_CODE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Write raw bytes to code memory.
 /// Uses a PermissionGuard to ensure the page is never left writable, even on panic or
 /// early return. The guard's Drop will restore permissions on a best-effort basis if
@@ -468,6 +473,8 @@ impl Drop for InlineHook {
 /// already committed and the hook state is correct.
 fn write_code(dest: *mut u8, src: &[u8]) -> Result<()> {
     validate_code_ptr(dest, src.len())?;
+    // Held across the full make-writable/copy/restore sequence — see WRITE_CODE_LOCK.
+    let _lock = WRITE_CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let guard = unsafe { PermissionGuard::make_writable(dest, src.len()) }?;
     unsafe {
         copy_nonoverlapping(src.as_ptr(), dest, src.len());
@@ -845,18 +852,21 @@ mod drop_tests {
         (p as *mut u8, len)
     }
 
+    // Above the x86-64 canonical limit (0x0000_7FFF_FFFF_FFFF) — the OS can never map
+    // anything here, so mprotect on it fails deterministically no matter what else in
+    // the process is concurrently mapping/unmapping memory.
+    const UNMAPPABLE_TARGET: *mut u8 = 0x0000_8000_0000_0000 as *mut u8;
+
     // If `uninstall()` fails to restore the original prologue during `Drop`, the target
     // still holds a JMP into the trampoline. `Drop` must leak the trampoline rather than
     // free it — freeing it would leave the target jumping into unmapped memory and crash
-    // on the next call. We force the restore to fail by pointing `target_address` at an
-    // unmapped page, so the restoring `mprotect` fails with ENOMEM and `installed` stays true.
+    // on the next call. We force the restore to fail by pointing `target_address` at
+    // UNMAPPABLE_TARGET, so the restoring `mprotect` fails with ENOMEM and `installed`
+    // stays true.
     #[test]
     fn drop_leaks_trampoline_when_restore_fails() {
         // A live trampoline mapping we can probe after Drop.
         let (tramp, tramp_len) = map_page();
-        // A page we immediately unmap, yielding a reliably-unmapped target address.
-        let (target, target_len) = map_page();
-        assert_eq!(unsafe { libc::munmap(target.cast(), target_len) }, 0);
 
         {
             let hook = InlineHook {
@@ -864,7 +874,7 @@ mod drop_tests {
                 installed: true,
                 active: false, // skip disable() so uninstall() goes straight to the restore
                 overwrite_size: 14,
-                target_address: target, // unmapped -> restore's mprotect fails, installed stays true
+                target_address: UNMAPPABLE_TARGET,
                 detour_address: std::ptr::null(),
                 trampoline_address: tramp,
                 trampoline_size: tramp_len,
@@ -906,6 +916,45 @@ mod code_range_tests {
                 Err(HookError::InvalidCodeRange { kind, .. }) => assert_eq!(kind, expected),
                 other => panic!("expected InvalidCodeRange({expected:?}), got {other:?}"),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod write_code_concurrency_tests {
+    use super::*;
+
+    // Two offsets into one allocation stand in for two targets that happen to share
+    // a page, which WRITE_CODE_LOCK must keep safe under concurrent writes.
+    #[test]
+    fn concurrent_write_code_on_shared_page_does_not_race() {
+        let page = os::alloc_executable(&[0u8; 64]).expect("failed to allocate executable page");
+        // Plain integers to cross the thread boundary — *mut u8 isn't Send/Sync, but both
+        // offsets are known to lie in the same page for the whole test, so racing writes
+        // through them from other threads is exactly the scenario under test.
+        let dest_a = page as usize;
+        let dest_b = page as usize + 32;
+
+        let pattern_a = [0xAAu8; 16];
+        let pattern_b = [0xBBu8; 16];
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..2000 {
+                        write_code(dest_a as *mut u8, &pattern_a).expect("write_code on A failed");
+                    }
+                });
+                scope.spawn(|| {
+                    for _ in 0..2000 {
+                        write_code(dest_b as *mut u8, &pattern_b).expect("write_code on B failed");
+                    }
+                });
+            }
+        });
+
+        unsafe {
+            os::free_executable(page, 64).expect("failed to free executable page");
         }
     }
 }
