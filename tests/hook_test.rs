@@ -6,11 +6,16 @@ use hookworm::hook;
 // inlined away; the function is referenced by raw address only, so no
 // #[no_mangle] / -rdynamic is needed for the cross-platform tests.
 
+// `seed` (line!(), unique per call site) is routed through black_box so
+// release builds can't constant-fold the body down below the 14-byte JMP
+// stub, or identical-code-fold this target with the other targets this
+// macro defines — both of which defeated per-target hook isolation.
 macro_rules! define_target {
     ($name:ident) => {
         #[inline(never)]
         pub extern "C" fn $name() -> u64 {
-            let mut x: u64 = 1;
+            let seed: u64 = line!() as u64;
+            let mut x: u64 = std::hint::black_box(seed);
             x += 2;
             x += 3;
             x += 4;
@@ -18,7 +23,7 @@ macro_rules! define_target {
             x += 6;
             x += 7;
             x += 8;
-            x
+            std::hint::black_box(x) - (seed - 1)
         }
     };
 }
@@ -416,7 +421,8 @@ fn test_typed_hook_install_into_double_install_errors() {
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub extern "C" fn test_target_resolve_symbol() -> u64 {
-    let mut x: u64 = 1;
+    let seed: u64 = line!() as u64;
+    let mut x: u64 = std::hint::black_box(seed);
     x += 2;
     x += 3;
     x += 4;
@@ -424,7 +430,7 @@ pub extern "C" fn test_target_resolve_symbol() -> u64 {
     x += 6;
     x += 7;
     x += 8;
-    x
+    std::hint::black_box(x) - (seed - 1)
 }
 
 #[cfg(target_os = "linux")]

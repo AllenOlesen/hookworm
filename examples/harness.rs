@@ -36,6 +36,15 @@ extern "C" fn replace_detour(_seed: u64) -> u64 {
     0xDEAD
 }
 
+/// Calls `compute` through a black_box barrier on both the argument and the
+/// result. `compute` is pure from the optimizer's point of view, so without
+/// this, release builds CSE repeated `compute(7)` call sites into one and
+/// reuse the pre-hook value — the optimizer has no way to know the hook
+/// rewrites `compute`'s code between calls.
+fn call_compute(seed: u64) -> u64 {
+    std::hint::black_box(compute(std::hint::black_box(seed)))
+}
+
 static FORWARD_HOOK: OnceLock<TypedHook<TargetFn>> = OnceLock::new();
 
 /// Observe-and-forward detour: calls the original through the trampoline and
@@ -93,7 +102,7 @@ fn main() {
     );
 
     let mut r = Report::new();
-    let baseline = compute(7);
+    let baseline = call_compute(7);
 
     // --- core lifecycle via install_at (works on every supported OS) ---------
     r.check(
@@ -116,29 +125,29 @@ fn main() {
     };
     r.check(
         "install",
-        compute(7) == 0xDEAD,
-        format!("detour returned {:#x}", compute(7)),
+        call_compute(7) == 0xDEAD,
+        format!("detour returned {:#x}", call_compute(7)),
     );
 
     r.check_ok("disable", hook.disable());
     r.check(
         "disable runs original",
-        compute(7) == baseline,
-        format!("compute(7) = {}", compute(7)),
+        call_compute(7) == baseline,
+        format!("compute(7) = {}", call_compute(7)),
     );
 
     r.check_ok("enable", hook.enable());
     r.check(
         "enable re-routes to detour",
-        compute(7) == 0xDEAD,
-        format!("compute(7) = {:#x}", compute(7)),
+        call_compute(7) == 0xDEAD,
+        format!("compute(7) = {:#x}", call_compute(7)),
     );
 
     r.check_ok("uninstall", hook.uninstall());
     r.check(
         "uninstall restores original",
-        compute(7) == baseline,
-        format!("compute(7) = {}", compute(7)),
+        call_compute(7) == baseline,
+        format!("compute(7) = {}", call_compute(7)),
     );
 
     // --- typed observe-and-forward ------------------------------------------
@@ -153,8 +162,8 @@ fn main() {
     match forward {
         Ok(_) => r.check(
             "typed forward",
-            compute(7) == baseline + 1,
-            format!("detour returned original + 1 = {}", compute(7)),
+            call_compute(7) == baseline + 1,
+            format!("detour returned original + 1 = {}", call_compute(7)),
         ),
         Err(e) => r.check("typed forward", false, format!("install failed: {e:?}")),
     }

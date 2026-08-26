@@ -111,13 +111,9 @@ jobs:
         run: ./capi/run.sh
 
   release:
-    name: Test (release, non-gating)
+    name: Test (release)
     runs-on: docker
     container: rust:1-bookworm
-    # Non-gating: release-mode optimization breaks these steps (LLVM folds/CSEs
-    # code the tests rely on being distinct), not a library bug — tracked in #15.
-    # continue-on-error is per-step, not job-level, because forgejo-runner
-    # doesn't honour the job-level flag.
     steps:
       - name: Install build prerequisites
         run: |
@@ -132,8 +128,6 @@ jobs:
 
       - name: Test
         run: cargo test --release -- --test-threads=1
-        continue-on-error: true
 
       - name: Example harness
         run: cargo run --release --example harness
-        continue-on-error: true
