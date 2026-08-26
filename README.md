@@ -254,8 +254,9 @@ in the type's rustdoc.
 
 Distinct hooks may still be installed/enabled/disabled/uninstalled
 concurrently from different threads, even when their targets share a code
-page: the underlying `mprotect` toggle is serialized process-wide, so one
-hook's write can't land on a page another hook just made read-only.
+page: the underlying page-protection toggle (`mprotect` on Unix,
+`VirtualProtect` on Windows) is serialized process-wide, so one hook's
+write can't land on a page another hook just made read-only.
 
 ### Target function requirements
 

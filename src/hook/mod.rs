@@ -458,11 +458,12 @@ impl Drop for InlineHook {
     }
 }
 
-/// Serializes all `write_code` calls process-wide. mprotect operates on whole pages, so
-/// two targets sharing a page can otherwise interleave: thread A restores R|X on the
-/// shared page just as thread B's copy is landing, and B's write faults. Threading is
-/// documented as single-thread-per-hook (see [`InlineHook`]'s threading notes), which
-/// doesn't rule out two distinct hooks racing here from different threads.
+/// Serializes all `write_code` calls process-wide. The OS page-protection toggle
+/// (`mprotect` on Unix, `VirtualProtect` on Windows — see [`os`]) operates on whole
+/// pages, so two targets sharing a page can otherwise interleave: thread A restores
+/// R|X on the shared page just as thread B's copy is landing, and B's write faults.
+/// Threading is documented as single-thread-per-hook (see [`InlineHook`]'s threading
+/// notes), which doesn't rule out two distinct hooks racing here from different threads.
 static WRITE_CODE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Write raw bytes to code memory.
