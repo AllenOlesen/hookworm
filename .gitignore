@@ -3,5 +3,3 @@ scratch
 a.out
 .vscode
 .claude/settings.json
-/capi/target
-/capi/Cargo.lock
