@@ -919,3 +919,45 @@ mod code_range_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod write_code_concurrency_tests {
+    use super::*;
+
+    // Regression test for #14: write_code toggled a target's page protection with no
+    // synchronization between calls. Two targets sharing a page could interleave —
+    // thread A's restore to R|X landing between thread B's make-writable and copy —
+    // and the copy would fault. Two offsets into one allocation stand in for two
+    // targets that happen to share a page; WRITE_CODE_LOCK is what keeps this safe.
+    #[test]
+    fn concurrent_write_code_on_shared_page_does_not_race() {
+        let page = os::alloc_executable(&[0u8; 64]).expect("failed to allocate executable page");
+        // Plain integers to cross the thread boundary — *mut u8 isn't Send/Sync, but both
+        // offsets are known to lie in the same page for the whole test, so racing writes
+        // through them from other threads is exactly the scenario under test.
+        let dest_a = page as usize;
+        let dest_b = page as usize + 32;
+
+        let pattern_a = [0xAAu8; 16];
+        let pattern_b = [0xBBu8; 16];
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..2000 {
+                        write_code(dest_a as *mut u8, &pattern_a).expect("write_code on A failed");
+                    }
+                });
+                scope.spawn(|| {
+                    for _ in 0..2000 {
+                        write_code(dest_b as *mut u8, &pattern_b).expect("write_code on B failed");
+                    }
+                });
+            }
+        });
+
+        unsafe {
+            os::free_executable(page, 64).expect("failed to free executable page");
+        }
+    }
+}
