@@ -21,7 +21,7 @@ pub unsafe extern "C" fn hookworm_install_at(
     target: *mut u8,
     detour: *const u8,
 ) -> *mut InlineHook {
-    match unsafe { InlineHook::install_at("capi", target, detour) } {
+    match unsafe { InlineHook::install_at("capi", target, detour, None) } {
         Ok(hook) => Box::into_raw(Box::new(hook)),
         Err(e) => {
             eprintln!("hookworm_install_at failed: {e:?}");

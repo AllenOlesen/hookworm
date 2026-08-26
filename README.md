@@ -21,6 +21,8 @@ platform-specific pieces confined to small modules.
   needs, per instruction, rather than over-reading into adjacent pages.
 - **Flow-terminator detection** — refuses to hook functions too short to
   safely patch, instead of silently overwriting whatever is laid out next.
+  If you know the target's length, `install_at`/`install_at_raw` can take
+  it as an optional check that catches short functions the heuristic misses.
 
 ## Install
 
@@ -65,6 +67,7 @@ fn main() -> hook::Result<()> {
             "compute",
             compute as *mut u8,
             my_detour as *const u8,
+            None, // no caller-known length; rely on the flow-terminator heuristic
         )
     }?;
 
@@ -101,6 +104,7 @@ fn main() -> hook::Result<()> {
             "my_message_box",
             my_message_box as *mut u8,
             my_detour as *const u8,
+            None,
         )
     }?;
 

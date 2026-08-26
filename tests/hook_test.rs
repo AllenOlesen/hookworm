@@ -37,6 +37,7 @@ macro_rules! install {
                 stringify!($target),
                 $target as *mut u8,
                 test_destination as *const u8,
+                None,
             )
         }
         .expect("failed to install hook")
@@ -55,6 +56,8 @@ define_target!(test_target_double_install);
 define_target!(test_target_uninstall_twice);
 define_target!(test_target_drop_without_uninstall);
 define_target!(test_target_disable_then_uninstall);
+define_target!(test_target_short_target_len);
+define_target!(test_target_sufficient_target_len);
 
 const ORIGINAL_RESULT: u64 = 36; // 1+2+3+4+5+6+7+8
 const HOOKED_RESULT: u64 = 0xDEAD;
@@ -211,6 +214,7 @@ fn test_double_install_returns_error() {
             "test_target_double_install",
             test_target_double_install as *mut u8,
             test_destination as *const u8,
+            None,
         )
     };
     // The already-written JMP stub is a flow terminator, so the engine rejects
@@ -223,6 +227,54 @@ fn test_double_install_returns_error() {
         ),
         "second install should fail with PrologueTooShort"
     );
+}
+
+#[test]
+fn test_install_at_rejects_too_short_target_len() {
+    // A caller-supplied length shorter than the ~14-byte JMP stub is rejected
+    // up front, even though this target's real prologue would pass the
+    // flow-terminator heuristic just fine.
+    let result = unsafe {
+        hook::InlineHook::install_at(
+            "test_target_short_target_len",
+            test_target_short_target_len as *mut u8,
+            test_destination as *const u8,
+            Some(4),
+        )
+    };
+    match result.unwrap_err() {
+        hook::HookError::TargetTooShort { len, needed, .. } => {
+            assert_eq!(len, 4);
+            assert_eq!(
+                needed, 14,
+                "hook stub is 6-byte JMP + 8-byte absolute address"
+            );
+        }
+        other => panic!("expected TargetTooShort, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_install_at_accepts_sufficient_target_len() {
+    // A caller-supplied length that covers the hook stub must not block an
+    // otherwise-valid install.
+    let mut hook = unsafe {
+        hook::InlineHook::install_at(
+            "test_target_sufficient_target_len",
+            test_target_sufficient_target_len as *mut u8,
+            test_destination as *const u8,
+            Some(64),
+        )
+    }
+    .expect("install with a sufficient target_len should succeed");
+
+    assert_eq!(
+        test_target_sufficient_target_len(),
+        HOOKED_RESULT,
+        "hook was not called"
+    );
+
+    hook.uninstall().expect("uninstall should succeed");
 }
 
 #[test]
@@ -420,6 +472,7 @@ fn test_typed_hook_install_at_raw_and_lifecycle() {
             "test_target_install_at_raw_lifecycle",
             target_ptr,
             install_into_detour as TypedTargetFn,
+            None,
         )
     }
     .expect("install_at_raw failed");
@@ -790,6 +843,7 @@ fn test_detour_guard_catches_panic_from_inside_installed_hook() {
             "test_target_detour_guard_in_real_detour",
             test_target_detour_guard_in_real_detour as *mut u8,
             panicking_detour_with_guard as *const u8,
+            None,
         )
     }
     .expect("failed to install hook");

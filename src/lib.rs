@@ -74,8 +74,9 @@
 //! All fallible operations return [`hook::Result`], a `Result` aliased to the
 //! crate's own [`hook::HookError`] enum. `HookError` is matchable, so callers
 //! can distinguish a structurally un-hookable target
-//! ([`hook::HookError::PrologueTooShort`], [`hook::HookError::NotRelocatable`])
-//! from a transient OS failure ([`hook::HookError::Os`], which carries the
+//! ([`hook::HookError::PrologueTooShort`], [`hook::HookError::TargetTooShort`],
+//! [`hook::HookError::NotRelocatable`]) from a transient OS failure
+//! ([`hook::HookError::Os`], which carries the
 //! underlying [`std::io::Error`]) or a lookup miss
 //! ([`hook::HookError::SymbolNotFound`]).
 //!

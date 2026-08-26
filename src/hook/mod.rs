@@ -200,20 +200,31 @@ impl InlineHook {
     /// memory for the trampoline can't be allocated, or writing the hook stub fails.
     pub unsafe fn install(name: &str, detour: *const u8) -> Result<Self> {
         let target = resolve_symbol(name)?;
-        unsafe { Self::install_at(name, target, detour) }
+        unsafe { Self::install_at(name, target, detour, None) }
     }
 
     /// Install a hook directly at a known address, without symbol resolution.
     ///
     /// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
     ///
+    /// `target_len`, if known, is the caller-supplied length of the target function
+    /// in bytes. When it's shorter than the ~14-byte JMP stub, the target is rejected
+    /// with [`HookError::TargetTooShort`] before any prologue decoding, instead of
+    /// depending on the flow-terminator heuristic below — which only catches a `ret` /
+    /// unconditional `jmp` / `ud2` and misses a straight-line body that runs past the
+    /// target's end without one. `target_len` makes that rejection reliable; it doesn't
+    /// make a genuinely short function hookable. Pass `None` to rely on the heuristic
+    /// alone.
+    ///
     /// # Safety
     /// `target` must point to a valid function entry point. The target's prologue must
     /// have at least **~14 bytes** of non-terminating instructions to fit the absolute-JMP
-    /// stub. The engine refuses to install if it detects a `ret` / unconditional `jmp` /
-    /// `ud2` before reaching that threshold, but cannot catch a function that ends without
-    /// a terminator in its first 14 bytes. For functions known to be short, use a
-    /// different hooking technique (GOT/IAT, trampoline at a larger landing pad) instead.
+    /// stub. Without a `target_len`, the engine refuses to install if it detects a
+    /// `ret` / unconditional `jmp` / `ud2` before reaching that threshold, but cannot
+    /// catch a function that ends without a terminator in its first 14 bytes — supplying
+    /// `target_len` closes that gap. A function actually shorter than ~14 bytes still
+    /// can't be inline-hooked; use a different technique (GOT/IAT, trampoline at a
+    /// larger landing pad) instead.
     ///
     /// `detour` must point to a valid function with a compatible calling convention.
     /// It is never dereferenced during installation — an invalid address only crashes
@@ -223,12 +234,17 @@ impl InlineHook {
     /// Returns `Err` if the target's prologue can't be safely hooked (too short,
     /// RIP-relative instructions, unmapped pages), executable memory for the trampoline
     /// can't be allocated, or writing the hook stub fails.
-    pub unsafe fn install_at(name: &str, target: *mut u8, detour: *const u8) -> Result<Self> {
+    pub unsafe fn install_at(
+        name: &str,
+        target: *mut u8,
+        detour: *const u8,
+        target_len: Option<usize>,
+    ) -> Result<Self> {
         // Prepare the hook: decode instructions, build trampoline, generate JMP bytes.
         // prepare_inline_hook only reads from the target (R|X is sufficient) and allocates
         // its own executable memory for the trampoline — no write to target yet,
         // so no PermissionGuard is needed here. write_code() below handles its own W toggle.
-        let prepared = arch::prepare_inline_hook(target, detour)?;
+        let prepared = arch::prepare_inline_hook(target, detour, target_len)?;
 
         // Construct with installed = false so Drop's fallback branch frees the trampoline
         // if write_code fails below. `uninstall()` is only reachable once `installed = true`.
@@ -280,7 +296,7 @@ impl InlineHook {
     pub unsafe fn install_at_export(module: &str, export: &str, detour: *const u8) -> Result<Self> {
         let target = os::resolve_export_in(module, export)?;
         let name = format!("{module}!{export}");
-        unsafe { Self::install_at(&name, target, detour) }
+        unsafe { Self::install_at(&name, target, detour, None) }
     }
 
     pub fn function_name(&self) -> &str {
@@ -666,7 +682,7 @@ impl<F: Copy> TypedHook<F> {
     pub unsafe fn install(name: &str, target: F, detour: F) -> Result<Self> {
         Self::assert_f_is_pointer_sized();
         let target_ptr = unsafe { std::mem::transmute_copy::<F, *mut u8>(&target) };
-        unsafe { Self::install_at_raw(name, target_ptr, detour) }
+        unsafe { Self::install_at_raw(name, target_ptr, detour, None) }
     }
 
     /// Install a typed hook when the target address was resolved manually (e.g. via
@@ -674,7 +690,8 @@ impl<F: Copy> TypedHook<F> {
     /// pointer). Avoids the `transmute` round-trip users would otherwise need at the
     /// call site — we transmute the detour here and delegate to [`InlineHook::install_at`].
     ///
-    /// See [`InlineHook::install_at`] for the full safety and error contract.
+    /// See [`InlineHook::install_at`] for the full safety and error contract, including
+    /// what `target_len` does.
     ///
     /// # Safety
     /// Same as [`Self::install`], except the caller supplies `target` as a raw
@@ -683,10 +700,15 @@ impl<F: Copy> TypedHook<F> {
     ///
     /// # Errors
     /// Same as [`InlineHook::install_at`].
-    pub unsafe fn install_at_raw(name: &str, target: *mut u8, detour: F) -> Result<Self> {
+    pub unsafe fn install_at_raw(
+        name: &str,
+        target: *mut u8,
+        detour: F,
+        target_len: Option<usize>,
+    ) -> Result<Self> {
         Self::assert_f_is_pointer_sized();
         let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
-        let inner = unsafe { InlineHook::install_at(name, target, detour_ptr) }?;
+        let inner = unsafe { InlineHook::install_at(name, target, detour_ptr, target_len) }?;
         Ok(TypedHook {
             inner,
             _sig: PhantomData,
@@ -713,7 +735,7 @@ impl<F: Copy> TypedHook<F> {
         Self::assert_f_is_pointer_sized();
         let target = os::resolve_export_in(module, export)?;
         let name = format!("{module}!{export}");
-        unsafe { Self::install_at_raw(&name, target, detour) }
+        unsafe { Self::install_at_raw(&name, target, detour, None) }
     }
 
     /// Install a typed hook and place it into `slot` in a single call, returning a
