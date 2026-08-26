@@ -190,3 +190,38 @@ pub fn prepare_inline_hook(
         hook_bytes,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_inline_hook_rejects_rip_relative_prologue() {
+        // lea rax, [rip+0x10]  (48 8D 05 10 00 00 00, 7 bytes, RIP-relative)
+        // followed by NOPs padding to the 14-byte hook length without hitting
+        // a flow terminator.
+        let mut code = vec![0x48, 0x8D, 0x05, 0x10, 0x00, 0x00, 0x00];
+        code.extend(std::iter::repeat_n(0x90u8, 7));
+        let target = os::alloc_executable(&code).expect("failed to allocate executable page");
+
+        match prepare_inline_hook(target, std::ptr::null()) {
+            Err(HookError::NotRelocatable(_)) => {}
+            Ok(_) => panic!("expected NotRelocatable, got Ok"),
+            Err(e) => panic!("expected NotRelocatable, got {e:?}"),
+        }
+
+        unsafe { os::free_executable(target, code.len()) }.expect("failed to free executable page");
+    }
+
+    #[test]
+    fn get_original_instructions_reports_decode_error_for_undecodable_bytes() {
+        // 0x66 is the operand-size-override prefix; a run of them never completes
+        // into a valid instruction, forcing the decoder down the Decode-error path.
+        let bytes = [0x66u8; MAX_X86_64_INSTR_LEN + 4];
+        let result = get_original_instructions(bytes.as_ptr(), 14);
+        assert!(
+            matches!(result, Err(HookError::Decode { .. })),
+            "expected Decode error, got {result:?}"
+        );
+    }
+}

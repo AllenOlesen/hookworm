@@ -406,6 +406,57 @@ fn test_typed_hook_install_into_double_install_errors() {
 }
 
 // ---------------------------------------------------------------------------
+// TypedHook: install_at_raw and the enable/disable/uninstall wrappers
+// ---------------------------------------------------------------------------
+
+define_target!(test_target_install_at_raw_lifecycle);
+
+#[test]
+fn test_typed_hook_install_at_raw_and_lifecycle() {
+    let target_ptr = test_target_install_at_raw_lifecycle as *mut u8;
+
+    let mut hook = unsafe {
+        hook::TypedHook::<TypedTargetFn>::install_at_raw(
+            "test_target_install_at_raw_lifecycle",
+            target_ptr,
+            install_into_detour as TypedTargetFn,
+        )
+    }
+    .expect("install_at_raw failed");
+
+    assert_eq!(
+        test_target_install_at_raw_lifecycle(),
+        HOOKED_RESULT,
+        "install_at_raw hook destination was not called"
+    );
+
+    hook.disable().expect("typed disable failed");
+    assert_eq!(
+        test_target_install_at_raw_lifecycle(),
+        ORIGINAL_RESULT,
+        "original was not called after typed disable"
+    );
+
+    hook.enable().expect("typed enable failed");
+    assert_eq!(
+        test_target_install_at_raw_lifecycle(),
+        HOOKED_RESULT,
+        "hook was not called after typed re-enable"
+    );
+
+    hook.uninstall().expect("typed uninstall failed");
+    assert!(
+        !hook.is_installed(),
+        "hook should not be installed after typed uninstall"
+    );
+    assert_eq!(
+        test_target_install_at_raw_lifecycle(),
+        ORIGINAL_RESULT,
+        "original was not restored after typed uninstall"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Linux-only: symbol-resolution coverage
 // ---------------------------------------------------------------------------
 //
@@ -457,6 +508,27 @@ fn test_inline_hook_install_by_name() {
         test_target_resolve_symbol(),
         HOOKED_RESULT,
         "name-resolved hook destination was not called"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_resolve_symbol_missing_symbol_errors() {
+    let result = hook::resolve_symbol("this_symbol_does_not_exist_xyzzy");
+    assert!(
+        matches!(result, Err(hook::HookError::SymbolNotFound(_))),
+        "expected SymbolNotFound, got {result:?}"
+    );
+}
+
+// CString::new rejects interior NUL bytes identically on every OS's
+// resolve_symbol (see os/unix.rs and os/windows.rs), so this needs no cfg gate.
+#[test]
+fn test_resolve_symbol_interior_nul_returns_invalid_name() {
+    let result = hook::resolve_symbol("bad\0name");
+    assert!(
+        matches!(result, Err(hook::HookError::InvalidName(_))),
+        "expected InvalidName, got {result:?}"
     );
 }
 
@@ -530,6 +602,135 @@ fn test_install_at_export_unloaded_module_errors() {
     );
 }
 
+// Success-path coverage for install_at_export: we can't point it at the test
+// binary itself (dlopen(RTLD_NOLOAD) never matches the main executable, and
+// glibc refuses to dlopen a PIE executable a second time — both verified by
+// hand), and hooking a real libc export risks the exact prologue-length /
+// live-internal-use flakiness the resolve_export_in tests above deliberately
+// avoid. Instead we compile a tiny cdylib on the fly (rustc reads the source
+// from stdin, mirroring the approach libloading's own test suite uses for the
+// same problem) and load it as a genuine second shared object, which dlopen
+// accepts and RTLD_NOLOAD can then find.
+
+#[cfg(target_os = "linux")]
+fn install_at_export_fixture_path() -> &'static std::path::Path {
+    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        // CARGO_TARGET_TMPDIR is set by cargo for every integration test binary — no
+        // fallback to a shared temp dir, which would make the loaded-and-executed
+        // path depend on a world-writable, predictably-named file.
+        let out_dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        let out_path = out_dir.join("hookworm_install_at_export_fixture.so");
+
+        // Two distinct exports so the InlineHook and TypedHook tests each get
+        // their own target, per this file's one-target-per-test convention.
+        // Compiled without optimization (rustc's default with no -C opt-level),
+        // so unlike define_target! above, no black_box is needed to stop
+        // constant-folding — plain arithmetic keeps the prologue call-free and
+        // therefore relocatable.
+        let source = r#"
+#![crate_type = "cdylib"]
+#[unsafe(no_mangle)]
+pub extern "C" fn fixture_target_inline() -> u64 {
+    let mut x: u64 = 1;
+    x += 2; x += 3; x += 4; x += 5; x += 6; x += 7; x += 8;
+    x
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn fixture_target_typed() -> u64 {
+    let mut x: u64 = 1;
+    x += 2; x += 3; x += 4; x += 5; x += 6; x += 7; x += 8;
+    x
+}
+"#;
+
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let mut child = std::process::Command::new(rustc)
+            .args(["--crate-type", "cdylib", "-o"])
+            .arg(&out_path)
+            .arg("-")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn rustc to build the install_at_export fixture cdylib");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .expect("child stdin was not piped")
+                .write_all(source.as_bytes())
+                .expect("failed to write fixture source to rustc's stdin");
+        }
+        let status = child.wait().expect("failed to wait on rustc");
+        assert!(status.success(), "rustc failed to build the fixture cdylib");
+
+        out_path
+    })
+}
+
+// FIXTURE_ORIGINAL_RESULT matches the fixture source's own arithmetic (1+2+3+4+5+6+7+8).
+#[cfg(target_os = "linux")]
+const FIXTURE_ORIGINAL_RESULT: u64 = 36;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_install_at_export_hooks_a_loaded_shared_library() {
+    let path = install_at_export_fixture_path();
+    let lib = unsafe { libloading::Library::new(path) }.expect("failed to load fixture cdylib");
+    let symbol: libloading::Symbol<unsafe extern "C" fn() -> u64> =
+        unsafe { lib.get(b"fixture_target_inline\0") }.expect("failed to resolve fixture export");
+
+    assert_eq!(unsafe { symbol() }, FIXTURE_ORIGINAL_RESULT);
+
+    let _hook = unsafe {
+        hook::InlineHook::install_at_export(
+            path.to_str().expect("path is not valid UTF-8"),
+            "fixture_target_inline",
+            test_destination as *const u8,
+        )
+    }
+    .expect("install_at_export failed");
+
+    assert_eq!(
+        unsafe { symbol() },
+        HOOKED_RESULT,
+        "install_at_export hook destination was not called"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_typed_hook_install_at_export_hooks_a_loaded_shared_library() {
+    let path = install_at_export_fixture_path();
+    let lib = unsafe { libloading::Library::new(path) }.expect("failed to load fixture cdylib");
+    let symbol: libloading::Symbol<unsafe extern "C" fn() -> u64> =
+        unsafe { lib.get(b"fixture_target_typed\0") }.expect("failed to resolve fixture export");
+
+    assert_eq!(unsafe { symbol() }, FIXTURE_ORIGINAL_RESULT);
+
+    let mut hook = unsafe {
+        hook::TypedHook::<TypedTargetFn>::install_at_export(
+            path.to_str().expect("path is not valid UTF-8"),
+            "fixture_target_typed",
+            install_into_detour as TypedTargetFn,
+        )
+    }
+    .expect("typed install_at_export failed");
+
+    assert_eq!(
+        unsafe { symbol() },
+        HOOKED_RESULT,
+        "typed install_at_export hook destination was not called"
+    );
+
+    hook.uninstall().expect("typed uninstall failed");
+    assert_eq!(
+        unsafe { symbol() },
+        FIXTURE_ORIGINAL_RESULT,
+        "original was not restored after typed uninstall"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // detour_guard — panic-safety wrapper
 // ---------------------------------------------------------------------------
@@ -564,4 +765,41 @@ fn test_detour_guard_passes_through_complex_return_types() {
     // Make sure the helper works with types that aren't naturally UnwindSafe.
     let result: Vec<u32> = hook::detour_guard(vec![], || vec![1, 2, 3]);
     assert_eq!(result, vec![1, 2, 3]);
+}
+
+// The tests above call detour_guard directly; this one calls it from inside a
+// detour reached via a real installed hook, its only actual use — proving a
+// panicking detour returns its fallback across the JMP-patched call instead
+// of unwinding into the target's caller.
+
+define_target!(test_target_detour_guard_in_real_detour);
+
+extern "C" fn panicking_detour_with_guard() -> u64 {
+    hook::detour_guard(HOOKED_RESULT, || -> u64 {
+        panic!("intentional test panic inside a real detour — detour_guard should catch me");
+    })
+}
+
+#[test]
+fn test_detour_guard_catches_panic_from_inside_installed_hook() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+
+    let _hook = unsafe {
+        hook::InlineHook::install_at(
+            "test_target_detour_guard_in_real_detour",
+            test_target_detour_guard_in_real_detour as *mut u8,
+            panicking_detour_with_guard as *const u8,
+        )
+    }
+    .expect("failed to install hook");
+
+    let result = test_target_detour_guard_in_real_detour();
+
+    std::panic::set_hook(prev_hook);
+
+    assert_eq!(
+        result, HOOKED_RESULT,
+        "detour_guard did not return the fallback across the hooked call"
+    );
 }

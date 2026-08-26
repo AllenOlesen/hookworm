@@ -38,3 +38,72 @@ pub(super) fn page_aligned_range(
 
     Ok((first_page as *mut u8, total_len))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: usize = 4096;
+
+    #[test]
+    fn page_aligned_range_rejects_zero_length() {
+        let result = page_aligned_range(0x1000 as *mut u8, 0, PAGE);
+        assert!(
+            matches!(result, Err(HookError::Internal(_))),
+            "expected Internal, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn page_aligned_range_rejects_non_power_of_two_page_len() {
+        for bad_page_len in [0, 3000] {
+            let result = page_aligned_range(0x1000 as *mut u8, 16, bad_page_len);
+            assert!(
+                matches!(result, Err(HookError::Internal(_))),
+                "page_len={bad_page_len}: expected Internal, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_aligned_range_rejects_address_overflow() {
+        let result = page_aligned_range(usize::MAX as *mut u8, 16, PAGE);
+        assert!(
+            matches!(
+                result,
+                Err(HookError::InvalidCodeRange {
+                    kind: CodeRangeError::AddressOverflow,
+                    ..
+                })
+            ),
+            "expected AddressOverflow, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn page_aligned_range_covers_single_page_for_aligned_address() {
+        let (page_ptr, total_len) =
+            page_aligned_range((PAGE * 3) as *mut u8, 16, PAGE).expect("should succeed");
+        assert_eq!(page_ptr as usize, PAGE * 3);
+        assert_eq!(total_len, PAGE);
+    }
+
+    #[test]
+    fn page_aligned_range_floors_unaligned_address_to_its_page() {
+        let address = PAGE * 3 + 100;
+        let (page_ptr, total_len) =
+            page_aligned_range(address as *mut u8, 16, PAGE).expect("should succeed");
+        assert_eq!(page_ptr as usize, PAGE * 3);
+        assert_eq!(total_len, PAGE);
+    }
+
+    #[test]
+    fn page_aligned_range_spans_two_pages_when_range_straddles_boundary() {
+        // Starts 16 bytes before a page boundary and runs 32 bytes past it.
+        let address = PAGE * 3 - 16;
+        let (page_ptr, total_len) =
+            page_aligned_range(address as *mut u8, 48, PAGE).expect("should succeed");
+        assert_eq!(page_ptr as usize, PAGE * 2);
+        assert_eq!(total_len, PAGE * 2);
+    }
+}
