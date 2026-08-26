@@ -5,7 +5,8 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-$lib = "target\debug"
+# capi is a workspace member, so cargo builds into the workspace root's target\.
+$lib = "..\target\debug"
 
 Write-Host "==> building cdylib"
 cargo build

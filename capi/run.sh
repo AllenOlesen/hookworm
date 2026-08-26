@@ -6,7 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 CC="${CC:-cc}"
-LIB="target/debug"
+# capi is a workspace member, so cargo builds into the workspace root's target/.
+LIB="../target/debug"
 
 echo "==> building cdylib"
 cargo build
