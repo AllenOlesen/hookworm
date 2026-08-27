@@ -467,7 +467,7 @@ define_target!(test_target_install_at_raw_lifecycle);
 fn test_typed_hook_install_at_raw_and_lifecycle() {
     let target_ptr = test_target_install_at_raw_lifecycle as *mut u8;
 
-    let mut hook = unsafe {
+    let hook = unsafe {
         hook::TypedHook::<TypedTargetFn>::install_at_raw(
             "test_target_install_at_raw_lifecycle",
             target_ptr,
@@ -483,21 +483,21 @@ fn test_typed_hook_install_at_raw_and_lifecycle() {
         "install_at_raw hook destination was not called"
     );
 
-    hook.disable().expect("typed disable failed");
+    unsafe { hook.disable() }.expect("typed disable failed");
     assert_eq!(
         test_target_install_at_raw_lifecycle(),
         ORIGINAL_RESULT,
         "original was not called after typed disable"
     );
 
-    hook.enable().expect("typed enable failed");
+    unsafe { hook.enable() }.expect("typed enable failed");
     assert_eq!(
         test_target_install_at_raw_lifecycle(),
         HOOKED_RESULT,
         "hook was not called after typed re-enable"
     );
 
-    hook.uninstall().expect("typed uninstall failed");
+    unsafe { hook.uninstall() }.expect("typed uninstall failed");
     assert!(
         !hook.is_installed(),
         "hook should not be installed after typed uninstall"
@@ -506,6 +506,62 @@ fn test_typed_hook_install_at_raw_and_lifecycle() {
         test_target_install_at_raw_lifecycle(),
         ORIGINAL_RESULT,
         "original was not restored after typed uninstall"
+    );
+}
+
+// Regression coverage for #22: `enable`/`disable`/`uninstall` used to require
+// `&mut self`, which a `&'static Self` handed back by `install_into` (or read
+// back out of the `OnceLock` afterwards) can never provide — so a hook
+// installed the documented static-detour way could never be disabled or
+// uninstalled. This drives the full lifecycle through exactly that `&'static`
+// reference, not an owned variable, to prove the gap is closed.
+define_target!(test_target_static_lifecycle);
+
+static STATIC_LIFECYCLE_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
+
+extern "C" fn static_lifecycle_detour() -> u64 {
+    HOOKED_RESULT
+}
+
+#[test]
+fn test_typed_hook_lifecycle_through_static_reference() {
+    assert_eq!(test_target_static_lifecycle(), ORIGINAL_RESULT);
+
+    let hook_ref = unsafe {
+        hook::TypedHook::install_into(
+            &STATIC_LIFECYCLE_HOOK,
+            "test_target_static_lifecycle",
+            test_target_static_lifecycle as TypedTargetFn,
+            static_lifecycle_detour as TypedTargetFn,
+        )
+    }
+    .expect("install_into failed");
+
+    assert_eq!(test_target_static_lifecycle(), HOOKED_RESULT);
+
+    unsafe { hook_ref.disable() }.expect("disable through &'static Self failed");
+    assert_eq!(
+        test_target_static_lifecycle(),
+        ORIGINAL_RESULT,
+        "original was not called after disabling through the static reference"
+    );
+
+    unsafe { hook_ref.enable() }.expect("enable through &'static Self failed");
+    assert_eq!(
+        test_target_static_lifecycle(),
+        HOOKED_RESULT,
+        "detour was not called after re-enabling through the static reference"
+    );
+
+    // Re-fetch from the OnceLock, as a detour body would, to prove this isn't
+    // just working because `hook_ref` happens to be the same borrow.
+    unsafe { STATIC_LIFECYCLE_HOOK.get().unwrap().uninstall() }
+        .expect("uninstall through &'static Self failed");
+    assert!(!hook_ref.is_installed());
+    assert_eq!(
+        test_target_static_lifecycle(),
+        ORIGINAL_RESULT,
+        "original was not restored after uninstalling through the static reference"
     );
 }
 
@@ -761,7 +817,7 @@ fn test_typed_hook_install_at_export_hooks_a_loaded_shared_library() {
 
     assert_eq!(unsafe { symbol() }, FIXTURE_ORIGINAL_RESULT);
 
-    let mut hook = unsafe {
+    let hook = unsafe {
         hook::TypedHook::<TypedTargetFn>::install_at_export(
             path.to_str().expect("path is not valid UTF-8"),
             "fixture_target_typed",
@@ -776,7 +832,7 @@ fn test_typed_hook_install_at_export_hooks_a_loaded_shared_library() {
         "typed install_at_export hook destination was not called"
     );
 
-    hook.uninstall().expect("typed uninstall failed");
+    unsafe { hook.uninstall() }.expect("typed uninstall failed");
     assert_eq!(
         unsafe { symbol() },
         FIXTURE_ORIGINAL_RESULT,

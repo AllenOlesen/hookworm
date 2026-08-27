@@ -198,6 +198,20 @@ fn main() -> hook::Result<()> {
 }
 ```
 
+`TypedHook::enable`, `disable`, and `uninstall` take `&self` rather than
+`&mut self`, so they're reachable through the `&'static Self` this pattern
+hands back (or through `COMPUTE_HOOK.get()` from anywhere, including the
+detour body itself) — no owned `&mut` binding is needed to tear the hook
+down. They're `unsafe`: the underlying prologue patch is still a non-atomic
+write that must not race with the target executing on another thread, and
+`uninstall` frees the trampoline, which is a use-after-free if some other
+thread is mid-call through `original()`'s returned pointer at the time. See
+`TypedHook`'s rustdoc (`src/hook/mod.rs`) for the full contract.
+
+```rust
+unsafe { COMPUTE_HOOK.get().unwrap().uninstall() }?;
+```
+
 ### Symbol-name resolution (Linux)
 
 When the target lives in the main executable, name-based installation
