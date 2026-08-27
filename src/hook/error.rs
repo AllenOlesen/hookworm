@@ -112,6 +112,14 @@ pub enum HookError {
     /// of two). Indicates a bug in the engine or a pathological environment.
     #[error("internal invariant violated: {0}")]
     Internal(&'static str),
+
+    /// A `Mutex` guarding hook state was poisoned by a panic in another
+    /// thread while it was held, so the data it protects may be
+    /// inconsistent. The operation was refused rather than silently
+    /// proceeding on unknown state. `context` names which lock (e.g.
+    /// `"write_code"` or `"TypedHook"`).
+    #[error("internal lock '{context}' is poisoned by a prior panic")]
+    LockPoisoned { context: &'static str },
 }
 
 /// The specific way a raw code pointer / range failed validation, carried by

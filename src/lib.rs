@@ -7,8 +7,8 @@
 //!
 //! ## Quick start
 //!
-//! Install a hook, call through the original via a typed wrapper, clean up on
-//! drop:
+//! Install a hook, call through the original via a typed wrapper, and tear it
+//! down when you're done:
 //!
 //! ```
 //! use hookworm::hook::TypedHook;
@@ -31,6 +31,12 @@
 //! }?;
 //! COMPUTE_HOOK.set(hook).ok();
 //! assert_eq!(compute(21), 43); // 21 * 2 + 1
+//!
+//! // `enable`/`disable`/`uninstall` take `&self`, so they're reachable
+//! // through the static even though the hook now lives inside it — a static
+//! // is never dropped, so this is how you actually tear one down.
+//! unsafe { COMPUTE_HOOK.get().unwrap().uninstall() }?;
+//! assert_eq!(compute(21), 42); // original restored
 //! # Ok(()) }
 //! ```
 //!

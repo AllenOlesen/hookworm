@@ -165,16 +165,27 @@ fn main() {
         )
     };
     match forward {
-        Ok(_) => r.check(
-            "typed forward",
-            call_compute(7) == baseline + 1,
-            format!("detour returned original + 1 = {}", call_compute(7)),
-        ),
+        Ok(_) => {
+            r.check(
+                "typed forward",
+                call_compute(7) == baseline + 1,
+                format!("detour returned original + 1 = {}", call_compute(7)),
+            );
+
+            // `TypedHook::uninstall` takes `&self`, so it's reachable through
+            // the `&'static Self` this static-detour pattern hands back --
+            // unlike the `InlineHook` path above, no owned `&mut` is needed.
+            r.check_ok("typed uninstall", unsafe {
+                FORWARD_HOOK.get().expect("FORWARD_HOOK set").uninstall()
+            });
+            r.check(
+                "typed uninstall restores original",
+                call_compute(7) == baseline,
+                format!("compute(7) = {}", call_compute(7)),
+            );
+        }
         Err(e) => r.check("typed forward", false, format!("install failed: {e:?}")),
     }
-    // `compute` stays hooked past this point: the detour needs the hook in the
-    // `static`, so there's no `&mut` to uninstall through. Nothing below calls
-    // `compute`, so leaving it patched is harmless for the rest of the run.
 
     // --- platform-specific symbol resolution --------------------------------
     symbol_checks(&mut r);

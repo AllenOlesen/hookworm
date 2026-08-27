@@ -5,7 +5,8 @@ pub use error::{CodeRangeError, HookError, Result};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::copy_nonoverlapping;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// RAII guard that makes a code region writable and restores its original permissions on drop.
 /// If `restore()` is called explicitly, its result is returned to the caller; otherwise the
@@ -490,7 +491,13 @@ static WRITE_CODE_LOCK: Mutex<()> = Mutex::new(());
 fn write_code(dest: *mut u8, src: &[u8]) -> Result<()> {
     validate_code_ptr(dest, src.len())?;
     // Held across the full make-writable/copy/restore sequence — see WRITE_CODE_LOCK.
-    let _lock = WRITE_CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // A prior panic while holding this lock means some other write to code memory may
+    // have been left half-done; refuse rather than risk compounding it.
+    let _lock = WRITE_CODE_LOCK
+        .lock()
+        .map_err(|_| HookError::LockPoisoned {
+            context: "write_code",
+        })?;
     let guard = unsafe { PermissionGuard::make_writable(dest, src.len()) }?;
     unsafe {
         copy_nonoverlapping(src.as_ptr(), dest, src.len());
@@ -622,6 +629,11 @@ where
 ///
 /// install();
 /// assert_eq!(real_foo(20), 41); // 20 * 2 + 1
+///
+/// // `enable`/`disable`/`uninstall` take `&self`, so they're reachable
+/// // through the static that owns the hook.
+/// unsafe { FOO_HOOK.get().unwrap().uninstall() }.expect("uninstall failed");
+/// assert_eq!(real_foo(20), 40); // original restored
 /// ```
 ///
 /// The `OnceLock` (or another static) is still needed because detours are
@@ -630,28 +642,49 @@ where
 /// All threading, overlap, and calling-convention constraints from
 /// [`InlineHook`] apply here too — this wrapper adds type safety, not additional
 /// guarantees.
+///
+/// Unlike `InlineHook`, whose lifecycle methods take `&mut self`,
+/// [`Self::enable`], [`Self::disable`], and [`Self::uninstall`] take `&self`
+/// and are `unsafe`. Taking `&self` is what makes them reachable through the
+/// `&'static Self` a static-detour pattern hands back (an `OnceLock` behind a
+/// shared static never yields `&mut`); `unsafe` documents that this
+/// reachability doesn't remove the underlying execution-time hazards — see the
+/// safety docs on each method.
 // Per C-STRUCT-BOUNDS: keep the struct definition bound-free. `PhantomData<F>`
 // compiles for any F, and the `F: Copy` constraint only matters inside methods
 // that transmute F to/from a raw pointer. Putting it on the struct would force
 // callers to restate the bound in `impl` blocks for no benefit.
 pub struct TypedHook<F> {
-    inner: InlineHook,
+    // Duplicates InlineHook::function_name: `function_name() -> &str` can't
+    // borrow through a temporary MutexGuard, so the name is cached here too.
+    name: String,
+    inner: Mutex<InlineHook>,
+    // Lock-free snapshot of the trampoline address so `original()` — called on
+    // every detour invocation — never has to contend with an in-progress
+    // enable/disable/uninstall. Re-synced from `inner` after `uninstall()`.
+    trampoline: AtomicPtr<u8>,
     _sig: PhantomData<F>,
 }
 
-// TypedHook is Send + Sync under a narrow invariant: after install, the only
-// methods reachable through a shared reference are `original()` and the
-// getters, all of which are pure pointer reads. The mutating lifecycle methods
-// (`enable` / `disable` / `uninstall`) take `&mut self` and therefore cannot
-// race via a shared reference — the borrow checker rules out the "concurrent
-// enable() from thread A while thread B is in the detour" case at the type
-// level. The bound on F doesn't change the safety proof (F is in PhantomData,
-// no F-values are stored), so we impl for all F.
+// TypedHook is Send + Sync: `Mutex<InlineHook>` and `AtomicPtr` give the
+// struct its own interior synchronization, so no Rust-level data race is
+// possible on TypedHook's fields even though `InlineHook` itself is
+// `!Send + !Sync` (it holds raw pointers with no synchronization of its own).
+// The bound on F doesn't change the proof (F is in PhantomData, no F-values
+// are stored), so we impl for all F.
 //
-// Callers who bypass `&mut` (e.g. by pulling the hook out of a static for
-// reconfiguration) inherit the same threading contract as `InlineHook`: serialize
-// all hook operations and quiesce threads inside the target during changes. See
-// the "Threading" section of `InlineHook`'s rustdoc for the full picture.
+// This is *not* a safety proof for `enable` / `disable` / `uninstall`
+// themselves — hence they're `unsafe fn`. The Mutex serializes this struct's
+// own bookkeeping, but it cannot serialize against the *target function*
+// executing concurrently on another thread while its prologue is patched, nor
+// against a concurrent `uninstall()` freeing the trampoline while another
+// thread is mid-call through the pointer `original()` returned. Those hazards
+// already existed on `InlineHook` (see its "Threading" docs); the only thing
+// that changes here is that a shared `&TypedHook` — e.g. the `&'static Self`
+// `install_into` hands back — can now reach them at all, which used to be
+// impossible since the lifecycle methods needed `&mut self`. Callers must
+// serialize hook operations and quiesce threads inside the target/trampoline,
+// exactly as `InlineHook` requires.
 unsafe impl<F> Send for TypedHook<F> {}
 unsafe impl<F> Sync for TypedHook<F> {}
 
@@ -709,8 +742,12 @@ impl<F: Copy> TypedHook<F> {
         Self::assert_f_is_pointer_sized();
         let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
         let inner = unsafe { InlineHook::install_at(name, target, detour_ptr, target_len) }?;
+        let name = inner.function_name().to_string();
+        let trampoline = AtomicPtr::new(inner.trampoline() as *mut u8);
         Ok(TypedHook {
-            inner,
+            name,
+            inner: Mutex::new(inner),
+            trampoline,
             _sig: PhantomData,
         })
     }
@@ -746,6 +783,9 @@ impl<F: Copy> TypedHook<F> {
     /// uninstalls the target patch via `InlineHook::drop`. Treat a double-install as
     /// a programming error; no previously-installed hook inside `slot` is disturbed.
     ///
+    /// The returned `&'static Self` supports the full lifecycle: [`Self::enable`],
+    /// [`Self::disable`], and [`Self::uninstall`] all take `&self`.
+    ///
     /// # Safety
     /// Same as [`Self::install`].
     ///
@@ -765,7 +805,8 @@ impl<F: Copy> TypedHook<F> {
 
     /// Install a typed hook on a named export and place it into `slot` in a single
     /// call. See [`Self::install_at_export`] for module/export lookup semantics and
-    /// [`Self::install_into`] for slot semantics.
+    /// [`Self::install_into`] for slot semantics, including the full-lifecycle
+    /// note on the returned reference.
     ///
     /// # Safety
     /// Same as [`Self::install_at_export`].
@@ -810,44 +851,125 @@ impl<F: Copy> TypedHook<F> {
         // instead of silently miscopying bytes.
         Self::assert_f_is_pointer_sized();
 
-        let tramp = self.inner.trampoline();
+        let tramp = self.trampoline.load(Ordering::Acquire);
         // Safety: `F` is pointer-sized (checked above) and the caller supplied
         // a matching function pointer type at install time. transmute_copy
         // only copies min(size_of::<F>, size_of::<*const u8>) bytes, which the
         // assert above proves is the full value.
-        unsafe { std::mem::transmute_copy::<*const u8, F>(&tramp) }
+        unsafe { std::mem::transmute_copy::<*mut u8, F>(&tramp) }
     }
 
     /// See [`InlineHook::enable`].
-    pub fn enable(&mut self) -> Result<()> {
-        self.inner.enable()
+    ///
+    /// # Safety
+    /// Taking `&self` (backed by an internal `Mutex`) is what makes this
+    /// callable through a shared reference, such as the `&'static Self`
+    /// [`Self::install_into`] returns — see the `Send`/`Sync` note above
+    /// `TypedHook` for what the `Mutex` does and does not cover. The caller
+    /// must still serialize hook operations and ensure no thread is currently
+    /// executing inside the target function, exactly as required by
+    /// [`InlineHook`]'s "Threading" docs.
+    ///
+    /// # Errors
+    /// [`HookError::LockPoisoned`] if a prior panic left the internal lock
+    /// poisoned, in addition to the errors [`InlineHook::enable`] returns.
+    pub unsafe fn enable(&self) -> Result<()> {
+        let mut inner = self.inner.lock().map_err(|_| HookError::LockPoisoned {
+            context: "TypedHook",
+        })?;
+        inner.enable()
     }
 
     /// See [`InlineHook::disable`].
-    pub fn disable(&mut self) -> Result<()> {
-        self.inner.disable()
+    ///
+    /// # Safety
+    /// Same contract as [`Self::enable`].
+    ///
+    /// # Errors
+    /// Same as [`Self::enable`], plus the errors [`InlineHook::disable`] returns.
+    pub unsafe fn disable(&self) -> Result<()> {
+        let mut inner = self.inner.lock().map_err(|_| HookError::LockPoisoned {
+            context: "TypedHook",
+        })?;
+        inner.disable()
     }
 
     /// See [`InlineHook::uninstall`].
-    pub fn uninstall(&mut self) -> Result<()> {
-        self.inner.uninstall()
+    ///
+    /// # Safety
+    /// Same contract as [`Self::enable`], plus: this frees the trampoline
+    /// mapping. If another thread is concurrently executing through the
+    /// function pointer [`Self::original`] returned, freeing it out from under
+    /// that call is a use-after-free of executable memory. The caller must
+    /// ensure no such call is in flight anywhere.
+    ///
+    /// # Errors
+    /// Same as [`Self::enable`], plus the errors [`InlineHook::uninstall`] returns.
+    pub unsafe fn uninstall(&self) -> Result<()> {
+        let mut inner = self.inner.lock().map_err(|_| HookError::LockPoisoned {
+            context: "TypedHook",
+        })?;
+        let result = inner.uninstall();
+        // Re-sync from `inner` rather than unconditionally nulling: `uninstall`
+        // only clears its own trampoline_address once the prologue restore
+        // actually succeeds (see InlineHook::uninstall), so mirroring its
+        // post-call value preserves that same still-valid-on-failure behavior.
+        self.trampoline
+            .store(inner.trampoline() as *mut u8, Ordering::Release);
+        result
     }
 
-    pub fn is_installed(&self) -> bool {
-        self.inner.is_installed()
+    /// Whether the hook's target patch is still installed.
+    ///
+    /// # Errors
+    /// [`HookError::LockPoisoned`] if a prior panic left the internal lock poisoned.
+    pub fn is_installed(&self) -> Result<bool> {
+        let inner = self.inner.lock().map_err(|_| HookError::LockPoisoned {
+            context: "TypedHook",
+        })?;
+        Ok(inner.is_installed())
     }
 
-    pub fn is_active(&self) -> bool {
-        self.inner.is_active()
+    /// Whether the target is currently routed to the detour (as opposed to the
+    /// trampoline, after a [`Self::disable`]).
+    ///
+    /// # Errors
+    /// [`HookError::LockPoisoned`] if a prior panic left the internal lock poisoned.
+    pub fn is_active(&self) -> Result<bool> {
+        let inner = self.inner.lock().map_err(|_| HookError::LockPoisoned {
+            context: "TypedHook",
+        })?;
+        Ok(inner.is_active())
     }
 
     pub fn function_name(&self) -> &str {
-        self.inner.function_name()
+        &self.name
     }
 
     /// Escape hatch: access the underlying untyped [`InlineHook`].
-    pub fn as_inner(&self) -> &InlineHook {
-        &self.inner
+    ///
+    /// Returns a `MutexGuard` rather than a plain reference, since the
+    /// lifecycle methods above need `&self` to be reachable through a shared
+    /// static. Don't call [`Self::enable`], [`Self::disable`], or
+    /// [`Self::uninstall`] while the guard is alive — `std::sync::Mutex` is
+    /// not reentrant and doing so deadlocks.
+    ///
+    /// Unlike the lifecycle and query methods, this recovers from a poisoned
+    /// lock instead of failing: it hands out read access to whatever
+    /// bookkeeping state exists rather than refusing outright, which is the
+    /// appropriate behavior for a diagnostic escape hatch — the caller who
+    /// reaches for `as_inner()` has already opted into inspecting internals
+    /// directly and can judge the data for themselves.
+    ///
+    /// Note that panicking while *this* guard is held poisons the lock —
+    /// permanently, since there is no public way to clear it. From that point
+    /// on [`Self::enable`], [`Self::disable`], [`Self::uninstall`],
+    /// [`Self::is_installed`], and [`Self::is_active`] will all refuse with
+    /// [`HookError::LockPoisoned`] for the rest of the hook's life; only
+    /// dropping it (which restores the target directly, bypassing the lock)
+    /// recovers.
+    pub fn as_inner(&self) -> MutexGuard<'_, InlineHook> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -980,6 +1102,41 @@ mod write_code_concurrency_tests {
                 });
             }
         });
+
+        unsafe {
+            os::free_executable(page, 64).expect("failed to free executable page");
+        }
+    }
+
+    // WRITE_CODE_LOCK is a process-wide static, so leaving it poisoned would strand
+    // every other test in this binary that calls write_code (the test above
+    // included) — hence the explicit clear_poison() at the end. This is also why
+    // the test relies on --test-threads=1 (see the CI workflow's rationale): a
+    // concurrently-running test could observe the lock poisoned during the brief
+    // window before it's cleared.
+    #[test]
+    fn write_code_refuses_a_poisoned_lock() {
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = WRITE_CODE_LOCK.lock().unwrap();
+            panic!("intentional poison for write_code_refuses_a_poisoned_lock");
+        });
+        assert!(poisoned.is_err(), "closure should have panicked");
+        assert!(WRITE_CODE_LOCK.is_poisoned());
+
+        let page = os::alloc_executable(&[0u8; 64]).expect("failed to allocate executable page");
+        let result = write_code(page, &[0xAAu8; 4]);
+        assert!(
+            matches!(
+                result,
+                Err(HookError::LockPoisoned {
+                    context: "write_code"
+                })
+            ),
+            "expected LockPoisoned, got {result:?}"
+        );
+
+        WRITE_CODE_LOCK.clear_poison();
+        write_code(page, &[0xBBu8; 4]).expect("write_code should succeed once the lock is cleared");
 
         unsafe {
             os::free_executable(page, 64).expect("failed to free executable page");
