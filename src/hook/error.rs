@@ -2,7 +2,8 @@
 //!
 //! [`HookError`] is a flat, matchable enum: consumers can distinguish a
 //! structurally un-hookable target ([`HookError::PrologueTooShort`],
-//! [`HookError::NotRelocatable`]) from a transient OS failure
+//! [`HookError::TargetTooShort`], [`HookError::NotRelocatable`]) from a
+//! transient OS failure
 //! ([`HookError::Os`]) or a lookup miss ([`HookError::SymbolNotFound`]) and
 //! react accordingly. Addresses are carried as `usize` (not raw pointers) so the
 //! error stays `Send + Sync + 'static`, and no `zydis` types appear in any
@@ -50,6 +51,19 @@ pub enum HookError {
         address: usize,
         mnemonic: String,
         covered: usize,
+        needed: usize,
+    },
+
+    /// The caller supplied a known target function length that is shorter than
+    /// the hook stub, so the target was rejected before any prologue decoding —
+    /// a stronger, non-heuristic version of [`HookError::PrologueTooShort`].
+    #[error(
+        "target at {address:#x} is too short to hook: caller-supplied length is \
+         {len} but need at least {needed}"
+    )]
+    TargetTooShort {
+        address: usize,
+        len: usize,
         needed: usize,
     },
 

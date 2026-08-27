@@ -114,7 +114,12 @@ fn main() {
     // SAFETY: `compute` is a valid entry point with a >14-byte prologue and
     // `replace_detour` shares its `extern "C"` signature.
     let install = unsafe {
-        hook::InlineHook::install_at("compute", compute as *mut u8, replace_detour as *const u8)
+        hook::InlineHook::install_at(
+            "compute",
+            compute as *mut u8,
+            replace_detour as *const u8,
+            None,
+        )
     };
     let mut hook = match install {
         Ok(h) => h,

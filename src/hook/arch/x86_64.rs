@@ -83,7 +83,22 @@ const JMP_STUB: [u8; 6] = [
 fn get_original_instructions(
     target_address: *const u8,
     hook_len: usize,
+    target_len: Option<usize>,
 ) -> Result<(Vec<Instruction<VisibleOperands>>, usize)> {
+    // If the caller knows the target's real length, reject upfront when it's too
+    // short for the hook stub — catches the case the flow-terminator heuristic
+    // below misses: a straight-line body that runs past the target's end without
+    // hitting a terminator in its first `hook_len` bytes.
+    if let Some(len) = target_len
+        && len < hook_len
+    {
+        return Err(HookError::TargetTooShort {
+            address: target_address as usize,
+            len,
+            needed: hook_len,
+        });
+    }
+
     // x86 instruction size isn't fixed and we could only be partially replacing an instruction.
     // Decode full instructions incrementally, starting at the target and walking forward
     // until we've covered enough bytes to fit the hook stub. Only reads as many bytes as
@@ -170,13 +185,19 @@ pub fn generate_abs_jmp(destination_address: *const u8) -> Vec<u8> {
 
 /// Prepare an inline hook: decode the target's instructions, build a trampoline,
 /// and generate the JMP stub bytes. Does not write anything to the target.
+///
+/// `target_len`, if given, is the caller's known length of the target function.
+/// When it's shorter than the hook stub, the target is rejected immediately
+/// instead of relying on the flow-terminator heuristic during decode.
 pub fn prepare_inline_hook(
     target_address: *const u8,
     detour_address: *const u8,
+    target_len: Option<usize>,
 ) -> Result<HookPrepareResult> {
     let hook_bytes = generate_abs_jmp(detour_address);
 
-    let (orig_instructions, offset) = get_original_instructions(target_address, hook_bytes.len())?;
+    let (orig_instructions, offset) =
+        get_original_instructions(target_address, hook_bytes.len(), target_len)?;
 
     let (trampoline_address, overwrite_size, trampoline_size) =
         generate_trampoline(target_address, orig_instructions, offset)?;
@@ -204,7 +225,7 @@ mod tests {
         code.extend(std::iter::repeat_n(0x90u8, 7));
         let target = os::alloc_executable(&code).expect("failed to allocate executable page");
 
-        match prepare_inline_hook(target, std::ptr::null()) {
+        match prepare_inline_hook(target, std::ptr::null(), None) {
             Err(HookError::NotRelocatable(_)) => {}
             Ok(_) => panic!("expected NotRelocatable, got Ok"),
             Err(e) => panic!("expected NotRelocatable, got {e:?}"),
@@ -218,7 +239,34 @@ mod tests {
         // 0x66 is the operand-size-override prefix; a run of them never completes
         // into a valid instruction, forcing the decoder down the Decode-error path.
         let bytes = [0x66u8; MAX_X86_64_INSTR_LEN + 4];
-        let result = get_original_instructions(bytes.as_ptr(), 14);
+        let result = get_original_instructions(bytes.as_ptr(), 14, None);
+        assert!(
+            matches!(result, Err(HookError::Decode { .. })),
+            "expected Decode error, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn get_original_instructions_rejects_short_target_len_before_decoding() {
+        // Same undecodable bytes as above: if the length check didn't run first,
+        // this would fail with Decode instead of TargetTooShort.
+        let bytes = [0x66u8; MAX_X86_64_INSTR_LEN + 4];
+        let result = get_original_instructions(bytes.as_ptr(), 14, Some(10));
+        match result {
+            Err(HookError::TargetTooShort { len, needed, .. }) => {
+                assert_eq!(len, 10);
+                assert_eq!(needed, 14);
+            }
+            other => panic!("expected TargetTooShort, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn get_original_instructions_accepts_sufficient_target_len() {
+        // target_len >= hook_len must not short-circuit decoding — the undecodable
+        // bytes should still be reached and reported as a Decode error.
+        let bytes = [0x66u8; MAX_X86_64_INSTR_LEN + 4];
+        let result = get_original_instructions(bytes.as_ptr(), 14, Some(14));
         assert!(
             matches!(result, Err(HookError::Decode { .. })),
             "expected Decode error, got {result:?}"
