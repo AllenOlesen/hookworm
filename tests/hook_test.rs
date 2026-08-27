@@ -410,7 +410,10 @@ fn test_typed_hook_install_into_populates_slot() {
     }
     .expect("install_into failed");
 
-    assert!(hook_ref.is_active(), "returned hook should be active");
+    assert!(
+        hook_ref.is_active().unwrap(),
+        "returned hook should be active"
+    );
     assert_eq!(test_target_install_into(), HOOKED_RESULT);
 }
 
@@ -499,7 +502,7 @@ fn test_typed_hook_install_at_raw_and_lifecycle() {
 
     unsafe { hook.uninstall() }.expect("typed uninstall failed");
     assert!(
-        !hook.is_installed(),
+        !hook.is_installed().unwrap(),
         "hook should not be installed after typed uninstall"
     );
     assert_eq!(
@@ -557,11 +560,91 @@ fn test_typed_hook_lifecycle_through_static_reference() {
     // just working because `hook_ref` happens to be the same borrow.
     unsafe { STATIC_LIFECYCLE_HOOK.get().unwrap().uninstall() }
         .expect("uninstall through &'static Self failed");
-    assert!(!hook_ref.is_installed());
+    assert!(!hook_ref.is_installed().unwrap());
     assert_eq!(
         test_target_static_lifecycle(),
         ORIGINAL_RESULT,
         "original was not restored after uninstalling through the static reference"
+    );
+}
+
+// Regression coverage for the poison-recovery follow-up to #22: `enable` /
+// `disable` / `uninstall` / `is_installed` / `is_active` must refuse a
+// poisoned lock rather than silently proceeding on bookkeeping state a prior
+// panic may have left inconsistent. `as_inner()` and `function_name()` are
+// the deliberate exceptions -- they're read-only, so recovering is safe, and
+// `as_inner()` is the only way this test can force the poison in the first
+// place (the `Mutex` itself is a private field).
+define_target!(test_target_poisoned_typed_hook);
+
+#[test]
+fn test_typed_hook_lifecycle_methods_refuse_a_poisoned_lock() {
+    let hook = unsafe {
+        hook::TypedHook::<TypedTargetFn>::install_at_raw(
+            "test_target_poisoned_typed_hook",
+            test_target_poisoned_typed_hook as *mut u8,
+            install_into_detour as TypedTargetFn,
+            None,
+        )
+    }
+    .expect("install_at_raw failed");
+
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = hook.as_inner();
+        panic!("intentional poison for test_typed_hook_lifecycle_methods_refuse_a_poisoned_lock");
+    }));
+    assert!(poisoned.is_err(), "closure should have panicked");
+
+    assert!(
+        matches!(
+            unsafe { hook.enable() },
+            Err(hook::HookError::LockPoisoned {
+                context: "TypedHook"
+            })
+        ),
+        "enable should refuse a poisoned lock"
+    );
+    assert!(
+        matches!(
+            unsafe { hook.disable() },
+            Err(hook::HookError::LockPoisoned {
+                context: "TypedHook"
+            })
+        ),
+        "disable should refuse a poisoned lock"
+    );
+    assert!(
+        matches!(
+            hook.is_installed(),
+            Err(hook::HookError::LockPoisoned {
+                context: "TypedHook"
+            })
+        ),
+        "is_installed should refuse a poisoned lock"
+    );
+    assert!(
+        matches!(
+            hook.is_active(),
+            Err(hook::HookError::LockPoisoned {
+                context: "TypedHook"
+            })
+        ),
+        "is_active should refuse a poisoned lock"
+    );
+
+    // The read-only exceptions still work.
+    assert_eq!(hook.function_name(), "test_target_poisoned_typed_hook");
+    assert!(hook.as_inner().is_installed());
+
+    // Dropping the hook restores the original bytes via `InlineHook::drop`,
+    // which runs directly on the `Mutex`'s contents and so isn't blocked by
+    // the poison -- proving a poisoned static doesn't leave the target
+    // permanently hooked.
+    drop(hook);
+    assert_eq!(
+        test_target_poisoned_typed_hook(),
+        ORIGINAL_RESULT,
+        "original was not restored when the poisoned hook was dropped"
     );
 }
 

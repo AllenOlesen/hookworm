@@ -491,7 +491,13 @@ static WRITE_CODE_LOCK: Mutex<()> = Mutex::new(());
 fn write_code(dest: *mut u8, src: &[u8]) -> Result<()> {
     validate_code_ptr(dest, src.len())?;
     // Held across the full make-writable/copy/restore sequence — see WRITE_CODE_LOCK.
-    let _lock = WRITE_CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // A prior panic while holding this lock means some other write to code memory may
+    // have been left half-done; refuse rather than risk compounding it.
+    let _lock = WRITE_CODE_LOCK
+        .lock()
+        .map_err(|_| HookError::LockPoisoned {
+            context: "write_code",
+        })?;
     let guard = unsafe { PermissionGuard::make_writable(dest, src.len()) }?;
     unsafe {
         copy_nonoverlapping(src.as_ptr(), dest, src.len());
@@ -863,8 +869,14 @@ impl<F: Copy> TypedHook<F> {
     /// must still serialize hook operations and ensure no thread is currently
     /// executing inside the target function, exactly as required by
     /// [`InlineHook`]'s "Threading" docs.
+    ///
+    /// # Errors
+    /// [`HookError::LockPoisoned`] if a prior panic left the internal lock
+    /// poisoned, in addition to the errors [`InlineHook::enable`] returns.
     pub unsafe fn enable(&self) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().map_err(|_| HookError::LockPoisoned {
+            context: "TypedHook",
+        })?;
         inner.enable()
     }
 
@@ -872,8 +884,13 @@ impl<F: Copy> TypedHook<F> {
     ///
     /// # Safety
     /// Same contract as [`Self::enable`].
+    ///
+    /// # Errors
+    /// Same as [`Self::enable`], plus the errors [`InlineHook::disable`] returns.
     pub unsafe fn disable(&self) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().map_err(|_| HookError::LockPoisoned {
+            context: "TypedHook",
+        })?;
         inner.disable()
     }
 
@@ -885,8 +902,13 @@ impl<F: Copy> TypedHook<F> {
     /// function pointer [`Self::original`] returned, freeing it out from under
     /// that call is a use-after-free of executable memory. The caller must
     /// ensure no such call is in flight anywhere.
+    ///
+    /// # Errors
+    /// Same as [`Self::enable`], plus the errors [`InlineHook::uninstall`] returns.
     pub unsafe fn uninstall(&self) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().map_err(|_| HookError::LockPoisoned {
+            context: "TypedHook",
+        })?;
         let result = inner.uninstall();
         // Re-sync from `inner` rather than unconditionally nulling: `uninstall`
         // only clears its own trampoline_address once the prologue restore
@@ -897,18 +919,27 @@ impl<F: Copy> TypedHook<F> {
         result
     }
 
-    pub fn is_installed(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_installed()
+    /// Whether the hook's target patch is still installed.
+    ///
+    /// # Errors
+    /// [`HookError::LockPoisoned`] if a prior panic left the internal lock poisoned.
+    pub fn is_installed(&self) -> Result<bool> {
+        let inner = self.inner.lock().map_err(|_| HookError::LockPoisoned {
+            context: "TypedHook",
+        })?;
+        Ok(inner.is_installed())
     }
 
-    pub fn is_active(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_active()
+    /// Whether the target is currently routed to the detour (as opposed to the
+    /// trampoline, after a [`Self::disable`]).
+    ///
+    /// # Errors
+    /// [`HookError::LockPoisoned`] if a prior panic left the internal lock poisoned.
+    pub fn is_active(&self) -> Result<bool> {
+        let inner = self.inner.lock().map_err(|_| HookError::LockPoisoned {
+            context: "TypedHook",
+        })?;
+        Ok(inner.is_active())
     }
 
     pub fn function_name(&self) -> &str {
@@ -922,6 +953,21 @@ impl<F: Copy> TypedHook<F> {
     /// static. Don't call [`Self::enable`], [`Self::disable`], or
     /// [`Self::uninstall`] while the guard is alive — `std::sync::Mutex` is
     /// not reentrant and doing so deadlocks.
+    ///
+    /// Unlike the lifecycle and query methods, this recovers from a poisoned
+    /// lock instead of failing: it hands out read access to whatever
+    /// bookkeeping state exists rather than refusing outright, which is the
+    /// appropriate behavior for a diagnostic escape hatch — the caller who
+    /// reaches for `as_inner()` has already opted into inspecting internals
+    /// directly and can judge the data for themselves.
+    ///
+    /// Note that panicking while *this* guard is held poisons the lock —
+    /// permanently, since there is no public way to clear it. From that point
+    /// on [`Self::enable`], [`Self::disable`], [`Self::uninstall`],
+    /// [`Self::is_installed`], and [`Self::is_active`] will all refuse with
+    /// [`HookError::LockPoisoned`] for the rest of the hook's life; only
+    /// dropping it (which restores the target directly, bypassing the lock)
+    /// recovers.
     pub fn as_inner(&self) -> MutexGuard<'_, InlineHook> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1056,6 +1102,41 @@ mod write_code_concurrency_tests {
                 });
             }
         });
+
+        unsafe {
+            os::free_executable(page, 64).expect("failed to free executable page");
+        }
+    }
+
+    // WRITE_CODE_LOCK is a process-wide static, so leaving it poisoned would strand
+    // every other test in this binary that calls write_code (the test above
+    // included) — hence the explicit clear_poison() at the end. This is also why
+    // the test relies on --test-threads=1 (see the CI workflow's rationale): a
+    // concurrently-running test could observe the lock poisoned during the brief
+    // window before it's cleared.
+    #[test]
+    fn write_code_refuses_a_poisoned_lock() {
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = WRITE_CODE_LOCK.lock().unwrap();
+            panic!("intentional poison for write_code_refuses_a_poisoned_lock");
+        });
+        assert!(poisoned.is_err(), "closure should have panicked");
+        assert!(WRITE_CODE_LOCK.is_poisoned());
+
+        let page = os::alloc_executable(&[0u8; 64]).expect("failed to allocate executable page");
+        let result = write_code(page, &[0xAAu8; 4]);
+        assert!(
+            matches!(
+                result,
+                Err(HookError::LockPoisoned {
+                    context: "write_code"
+                })
+            ),
+            "expected LockPoisoned, got {result:?}"
+        );
+
+        WRITE_CODE_LOCK.clear_poison();
+        write_code(page, &[0xBBu8; 4]).expect("write_code should succeed once the lock is cleared");
 
         unsafe {
             os::free_executable(page, 64).expect("failed to free executable page");
