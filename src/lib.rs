@@ -12,13 +12,23 @@
 //!
 //! ```
 //! use hookworm::hook::TypedHook;
+//! use std::hint::black_box;
 //! use std::sync::OnceLock;
 //!
 //! type ComputeFn = extern "C" fn(i32) -> i32;
 //! static COMPUTE_HOOK: OnceLock<TypedHook<ComputeFn>> = OnceLock::new();
 //!
+//! // A one-line body like `x * 2` optimizes down to a couple of bytes — too
+//! // short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+//! // prologue long enough to hook in a release build.
 //! #[inline(never)]
-//! extern "C" fn compute(x: i32) -> i32 { x * 2 }
+//! extern "C" fn compute(x: i32) -> i32 {
+//!     let a = x.wrapping_add(1);
+//!     let b = a.wrapping_mul(3);
+//!     let c = b ^ 0x55;
+//!     let d = c.wrapping_add(a);
+//!     d.wrapping_add(b).wrapping_add(c)
+//! }
 //!
 //! extern "C" fn detour(x: i32) -> i32 {
 //!     let original = COMPUTE_HOOK.get().unwrap().original();
@@ -26,17 +36,23 @@
 //! }
 //!
 //! # fn main() -> hookworm::hook::Result<()> {
+//! // `black_box` on both sides of each call below is load-bearing, not
+//! // decoration: `compute` looks pure to the optimizer, which doesn't know
+//! // hookworm rewrites its machine code between calls. Without it, the
+//! // compiler treats repeated `compute(21)` call sites as redundant and
+//! // reuses the first result — silently hiding the hook taking effect.
+//! let baseline = black_box(compute(black_box(21)));
 //! let hook = unsafe {
 //!     TypedHook::install("compute", compute as ComputeFn, detour as ComputeFn)
 //! }?;
 //! COMPUTE_HOOK.set(hook).ok();
-//! assert_eq!(compute(21), 43); // 21 * 2 + 1
+//! assert_eq!(black_box(compute(black_box(21))), baseline + 1);
 //!
 //! // `enable`/`disable`/`uninstall` take `&self`, so they're reachable
 //! // through the static even though the hook now lives inside it — a static
 //! // is never dropped, so this is how you actually tear one down.
 //! unsafe { COMPUTE_HOOK.get().unwrap().uninstall() }?;
-//! assert_eq!(compute(21), 42); // original restored
+//! assert_eq!(black_box(compute(black_box(21))), baseline); // original restored
 //! # Ok(()) }
 //! ```
 //!
@@ -95,3 +111,8 @@
 //! failures inside `Drop` impls.
 
 pub mod hook;
+
+#[cfg(doctest)]
+mod readme_doctests {
+    #![doc = include_str!("../README.md")]
+}

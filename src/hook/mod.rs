@@ -606,6 +606,7 @@ where
 /// # Example
 ///
 /// ```
+/// use std::hint::black_box;
 /// use std::sync::OnceLock;
 /// use hookworm::hook::TypedHook;
 ///
@@ -613,8 +614,17 @@ where
 ///
 /// static FOO_HOOK: OnceLock<TypedHook<FooFn>> = OnceLock::new();
 ///
+/// // A one-line body like `x * 2` optimizes down to a couple of bytes — too
+/// // short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+/// // prologue long enough to hook in a release build.
 /// #[inline(never)]
-/// extern "C" fn real_foo(x: i32) -> i32 { x * 2 }
+/// extern "C" fn real_foo(x: i32) -> i32 {
+///     let a = x.wrapping_add(1);
+///     let b = a.wrapping_mul(3);
+///     let c = b ^ 0x55;
+///     let d = c.wrapping_add(a);
+///     d.wrapping_add(b).wrapping_add(c)
+/// }
 ///
 /// extern "C" fn my_detour(x: i32) -> i32 {
 ///     let original = FOO_HOOK.get().unwrap().original();
@@ -627,13 +637,19 @@ where
 ///     FOO_HOOK.set(hook).ok();
 /// }
 ///
+/// // `black_box` on both sides of each call below is load-bearing, not
+/// // decoration: `real_foo` looks pure to the optimizer, which doesn't know
+/// // hookworm rewrites its machine code between calls. Without it, the
+/// // compiler treats repeated `real_foo(20)` call sites as redundant and
+/// // reuses the first result — silently hiding the hook taking effect.
+/// let baseline = black_box(real_foo(black_box(20)));
 /// install();
-/// assert_eq!(real_foo(20), 41); // 20 * 2 + 1
+/// assert_eq!(black_box(real_foo(black_box(20))), baseline + 1);
 ///
 /// // `enable`/`disable`/`uninstall` take `&self`, so they're reachable
 /// // through the static that owns the hook.
 /// unsafe { FOO_HOOK.get().unwrap().uninstall() }.expect("uninstall failed");
-/// assert_eq!(real_foo(20), 40); // original restored
+/// assert_eq!(black_box(real_foo(black_box(20))), baseline); // original restored
 /// ```
 ///
 /// The `OnceLock` (or another static) is still needed because detours are

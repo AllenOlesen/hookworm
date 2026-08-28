@@ -49,10 +49,17 @@ use hookworm::hook;
 
 ```rust
 use hookworm::hook;
+use std::hint::black_box;
 
+// `x * 2` compiles too short to hook; chaining a few ops keeps the
+// prologue long enough for a release build.
 #[inline(never)]
 extern "C" fn compute(x: i32) -> i32 {
-    x * 2
+    let a = x.wrapping_add(1);
+    let b = a.wrapping_mul(3);
+    let c = b ^ 0x55;
+    let d = c.wrapping_add(a);
+    d.wrapping_add(b).wrapping_add(c)
 }
 
 extern "C" fn my_detour(x: i32) -> i32 {
@@ -60,7 +67,8 @@ extern "C" fn my_detour(x: i32) -> i32 {
 }
 
 fn main() -> hook::Result<()> {
-    assert_eq!(compute(5), 10);
+    // black_box stops the optimizer from reusing the pre-hook result below.
+    assert_eq!(black_box(compute(black_box(5))), 166);
 
     // SAFETY: `compute` is a valid function entry point with a prologue
     // larger than 14 bytes; `my_detour` has the same signature.
@@ -73,7 +81,7 @@ fn main() -> hook::Result<()> {
         )
     }?;
 
-    assert_eq!(compute(5), 1005); // detour ran
+    assert_eq!(black_box(compute(black_box(5))), 1005); // detour ran
 
     // Dropping `_hook` restores the target's original prologue.
     Ok(())
@@ -90,10 +98,17 @@ Win32 functions for clarity and portability.
 ```rust
 use hookworm::hook;
 
+// A one-line body like `arg * 3` optimizes down to a couple of bytes — too
+// short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+// prologue long enough to hook in a release build.
 #[inline(never)]
 extern "system" fn my_message_box(arg: i32) -> i32 {
     // stand-in for an actual Win32 call
-    arg * 3
+    let a = arg.wrapping_add(1);
+    let b = a.wrapping_mul(3);
+    let c = b ^ 0x55;
+    let d = c.wrapping_add(a);
+    d.wrapping_add(b).wrapping_add(c)
 }
 
 extern "system" fn my_detour(arg: i32) -> i32 {
@@ -163,15 +178,23 @@ into the slot in one call.
 
 ```rust
 use hookworm::hook::{self, TypedHook};
+use std::hint::black_box;
 use std::sync::OnceLock;
 
 type ComputeFn = extern "C" fn(i32) -> i32;
 
 static COMPUTE_HOOK: OnceLock<TypedHook<ComputeFn>> = OnceLock::new();
 
+// A one-line body like `x * 2` optimizes down to a couple of bytes — too
+// short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+// prologue long enough to hook in a release build.
 #[inline(never)]
 extern "C" fn compute(x: i32) -> i32 {
-    x * 2
+    let a = x.wrapping_add(1);
+    let b = a.wrapping_mul(3);
+    let c = b ^ 0x55;
+    let d = c.wrapping_add(a);
+    d.wrapping_add(b).wrapping_add(c)
 }
 
 extern "C" fn logging_detour(x: i32) -> i32 {
@@ -183,6 +206,13 @@ extern "C" fn logging_detour(x: i32) -> i32 {
 }
 
 fn main() -> hook::Result<()> {
+    // `black_box` on both sides of each call below is load-bearing, not
+    // decoration: `compute` looks pure to the optimizer, which doesn't know
+    // hookworm rewrites its machine code between calls. Without it, the
+    // compiler treats repeated `compute(21)` call sites as redundant and
+    // reuses the first result.
+    let baseline = black_box(compute(black_box(21)));
+
     // SAFETY: detour signature matches target; the detour doesn't escape
     // the hook's lifetime.
     unsafe {
@@ -194,8 +224,10 @@ fn main() -> hook::Result<()> {
         )
     }?;
 
-    // Prints "compute(21) was called" / "  returned 42" and returns 42.
-    assert_eq!(compute(21), 42);
+    // logging_detour forwards to the original and returns its result
+    // unchanged, so the value here matches the pre-hook baseline above —
+    // that's the point of an observe-and-forward detour.
+    assert_eq!(black_box(compute(black_box(21))), baseline);
     Ok(())
 }
 ```
@@ -210,7 +242,7 @@ write that must not race with the target executing on another thread, and
 thread is mid-call through `original()`'s returned pointer at the time. See
 `TypedHook`'s rustdoc (`src/hook/mod.rs`) for the full contract.
 
-```rust
+```rust,ignore
 unsafe { COMPUTE_HOOK.get().unwrap().uninstall() }?;
 ```
 
@@ -219,12 +251,23 @@ unsafe { COMPUTE_HOOK.get().unwrap().uninstall() }?;
 When the target lives in the main executable, name-based installation
 works:
 
-```rust
+```rust,no_run
 use hookworm::hook;
 
+// A one-line body like a bare literal optimizes down to a couple of bytes —
+// too short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+// prologue long enough to hook in a release build. `black_box` on the seed
+// keeps the whole chain from folding to a single constant, since this
+// function (unlike the examples above) takes no runtime argument to anchor
+// it.
 #[unsafe(no_mangle)]
 pub extern "C" fn exported_fn() -> u64 {
-    12345
+    let seed = std::hint::black_box(12345u64);
+    let a = seed.wrapping_add(1);
+    let b = a.wrapping_mul(3);
+    let c = b ^ 0x55;
+    let d = c.wrapping_add(a);
+    d.wrapping_add(b).wrapping_add(c)
 }
 
 extern "C" fn detour() -> u64 {
@@ -362,7 +405,7 @@ including all commits made before the `LICENSE` file was added. All
 prior contributions are retroactively licensed under Apache 2.0 by the
 copyright holder.
 
-```
+```text
 Copyright 2026 Allen Olesen
 
 Licensed under the Apache License, Version 2.0 (the "License");
