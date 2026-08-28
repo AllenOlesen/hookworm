@@ -259,8 +259,10 @@ use hookworm::hook;
 // prologue long enough to hook in a release build. `black_box` on the seed
 // keeps the whole chain from folding to a single constant, since this
 // function (unlike the examples above) takes no runtime argument to anchor
-// it.
+// it. `#[inline(never)]` is required too — see "Target function
+// requirements" below.
 #[unsafe(no_mangle)]
+#[inline(never)]
 pub extern "C" fn exported_fn() -> u64 {
     let seed = std::hint::black_box(12345u64);
     let a = seed.wrapping_add(1);
@@ -339,6 +341,15 @@ similar) will reject the target patch and no hook can be installed.
 - Prologue must not contain RIP-relative instructions in the first
   14 bytes. Typical compiler-emitted prologues (`push rbp; mov rbp, rsp;
   sub rsp, N`) don't.
+- If a caller can see the target's body at compile time and calls it
+  directly, mark the target `#[inline(never)]`. The patch only takes effect
+  at the target's own address — a call site the compiler inlined the
+  target's body into never reaches it. `install` still succeeds in this
+  case; the miss is silent. This risk tracks whatever the compiler can
+  inline across: any caller in the same crate, plus, under LTO, callers in
+  a dependent crate that hooks a function from this one. A target reached
+  only through dynamic linking (a loaded DLL or shared object) isn't
+  affected — there's no body for the compiler to see.
 
 ## Build and test
 

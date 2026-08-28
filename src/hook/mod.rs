@@ -139,6 +139,17 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// within `overwrite_size` bytes of each other (in practice: don't hook two functions
 /// whose entry points are closer than ~24 bytes apart).
 ///
+/// ## Inlining
+///
+/// The patch only takes effect at the target's own address. If a caller can see the
+/// target's body at compile time and calls it directly, and the target isn't marked
+/// `#[inline(never)]`, the compiler may inline that body into the call site — which
+/// then never reaches the patched code. `install` still succeeds; the miss is silent.
+/// This risk tracks whatever the compiler can inline across: any caller in the same
+/// crate, plus, under LTO, callers in a dependent crate that hooks a function from
+/// this one. A target reached only through dynamic linking (a loaded DLL or shared
+/// object) isn't affected — there's no body for the compiler to see.
+///
 /// ## Threading
 ///
 /// `InlineHook` is **`!Send` and `!Sync`** (enforced by the raw pointers it holds).
