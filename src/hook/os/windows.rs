@@ -24,19 +24,17 @@ pub fn page_size() -> Result<usize> {
 }
 
 /// Make the page(s) covering `[address, address + len)` writable.
-/// Returns the canonical original protection flags so `restore_permissions`
-/// can revert the change. The flags are returned as `i32` for signature parity
-/// with the Unix module; they're actually `PAGE_PROTECTION_FLAGS` (u32) under
-/// the hood and get cast back on restore.
-///
-/// Code pages on Windows are `PAGE_EXECUTE_READ` in practice, so that's what
-/// we return as the canonical "original" flags. Same simplifying assumption as
-/// `os/unix.rs::make_writable`.
+/// Returns the actual original protection flags — `VirtualProtect` reports the
+/// prior protection of the page(s) it changed — so `restore_permissions` can
+/// revert to exactly that, including on JIT pages that were already
+/// `PAGE_EXECUTE_READWRITE` rather than the `PAGE_EXECUTE_READ` ordinary code
+/// has. The flags are returned as `i32` for signature parity with the Unix
+/// module; they're actually `PAGE_PROTECTION_FLAGS` (u32) under the hood and
+/// get cast back on restore.
 ///
 /// # Safety
 /// `address` must be a valid pointer into executable code memory.
 pub unsafe fn make_writable(address: *mut u8, len: usize) -> Result<i32> {
-    let original_flags = PAGE_EXECUTE_READ as i32;
     let page_len = page_size()?;
     let (page_ptr, total_len) = page_aligned_range(address, len, page_len)?;
 
@@ -52,7 +50,7 @@ pub unsafe fn make_writable(address: *mut u8, len: usize) -> Result<i32> {
     if ok == 0 {
         return Err(HookError::os("VirtualProtect (make writable)"));
     }
-    Ok(original_flags)
+    Ok(old_flags as i32)
 }
 
 /// Restore memory protection flags on the page(s) covering `[address, address + len)`.
