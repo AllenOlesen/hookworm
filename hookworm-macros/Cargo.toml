@@ -1,0 +1,14 @@
+[package]
+name = "hookworm-macros"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Proc-macro support for hookworm (#[hookworm::detour])"
+repository = "https://github.com/AllenOlesen/hookworm"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "3.0", features = ["full"] }
+quote = "1.0"
