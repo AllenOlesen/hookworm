@@ -139,6 +139,17 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// within `overwrite_size` bytes of each other (in practice: don't hook two functions
 /// whose entry points are closer than ~24 bytes apart).
 ///
+/// ## Inlining
+///
+/// The patch only takes effect at the target's own address. If a caller can see the
+/// target's body at compile time and calls it directly, and the target isn't marked
+/// `#[inline(never)]`, the compiler may inline that body into the call site — which
+/// then never reaches the patched code. `install` still succeeds; the miss is silent.
+/// This risk tracks whatever the compiler can inline across: any caller in the same
+/// crate, plus, under LTO, callers in a dependent crate that hooks a function from
+/// this one. A target reached only through dynamic linking (a loaded DLL or shared
+/// object) isn't affected — there's no body for the compiler to see.
+///
 /// ## Threading
 ///
 /// `InlineHook` is **`!Send` and `!Sync`** (enforced by the raw pointers it holds).
@@ -606,6 +617,7 @@ where
 /// # Example
 ///
 /// ```
+/// use std::hint::black_box;
 /// use std::sync::OnceLock;
 /// use hookworm::hook::TypedHook;
 ///
@@ -613,8 +625,17 @@ where
 ///
 /// static FOO_HOOK: OnceLock<TypedHook<FooFn>> = OnceLock::new();
 ///
+/// // A one-line body like `x * 2` optimizes down to a couple of bytes — too
+/// // short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+/// // prologue long enough to hook in a release build.
 /// #[inline(never)]
-/// extern "C" fn real_foo(x: i32) -> i32 { x * 2 }
+/// extern "C" fn real_foo(x: i32) -> i32 {
+///     let a = x.wrapping_add(1);
+///     let b = a.wrapping_mul(3);
+///     let c = b ^ 0x55;
+///     let d = c.wrapping_add(a);
+///     d.wrapping_add(b).wrapping_add(c)
+/// }
 ///
 /// extern "C" fn my_detour(x: i32) -> i32 {
 ///     let original = FOO_HOOK.get().unwrap().original();
@@ -627,13 +648,19 @@ where
 ///     FOO_HOOK.set(hook).ok();
 /// }
 ///
+/// // `black_box` on both sides of each call below is load-bearing, not
+/// // decoration: `real_foo` looks pure to the optimizer, which doesn't know
+/// // hookworm rewrites its machine code between calls. Without it, the
+/// // compiler treats repeated `real_foo(20)` call sites as redundant and
+/// // reuses the first result — silently hiding the hook taking effect.
+/// let baseline = black_box(real_foo(black_box(20)));
 /// install();
-/// assert_eq!(real_foo(20), 41); // 20 * 2 + 1
+/// assert_eq!(black_box(real_foo(black_box(20))), baseline + 1);
 ///
 /// // `enable`/`disable`/`uninstall` take `&self`, so they're reachable
 /// // through the static that owns the hook.
 /// unsafe { FOO_HOOK.get().unwrap().uninstall() }.expect("uninstall failed");
-/// assert_eq!(real_foo(20), 40); // original restored
+/// assert_eq!(black_box(real_foo(black_box(20))), baseline); // original restored
 /// ```
 ///
 /// The `OnceLock` (or another static) is still needed because detours are
