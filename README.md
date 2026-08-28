@@ -12,8 +12,10 @@ platform-specific pieces confined to small modules.
 - **x86_64 Linux and Windows** — single codebase, cfg-gated OS layer.
 - **Safe lifecycle** — install / enable / disable / uninstall, with
   automatic cleanup on `Drop`.
-- **W^X compliant** — trampolines are allocated R|W, filled, then flipped
-  to R|X before any execution. Compatible with hardened kernels.
+- **Trampoline is W^X** — allocated R|W, filled, then flipped to R|X before
+  any execution, never simultaneously writable and executable. The target's
+  patched prologue is not; see [Threading](#threading) for why and what
+  that means for hardened kernels.
 - **Typed detours** — `TypedHook<F>` wraps a hook with a function-pointer
   type and a typed `original()` accessor, so your detour can call the
   pre-hook behavior without `transmute`.
@@ -275,6 +277,16 @@ concurrently from different threads, even when their targets share a code
 page: the underlying page-protection toggle (`mprotect` on Unix,
 `VirtualProtect` on Windows) is serialized process-wide, so one hook's
 write can't land on a page another hook just made read-only.
+
+Writing the ~14-byte JMP stub over the target briefly makes its page
+R|W|X (`mprotect(PROT_READ|PROT_WRITE|PROT_EXEC)` / `VirtualProtect
+PAGE_EXECUTE_READWRITE`), unlike the trampoline. A code page almost always
+holds more than one function, and any of them may be executing on another
+thread at the time of the write — dropping the page's execute permission
+during the write would fault whichever of those functions runs next, not
+just the target being patched. Kernels or policies that forbid R|W|X
+mappings outright (PaX/grsecurity MPROTECT, SELinux `deny_execmem`, and
+similar) will reject the target patch and no hook can be installed.
 
 ### Target function requirements
 
