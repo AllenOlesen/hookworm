@@ -179,8 +179,8 @@ impl HookError {
 
     /// Construct an [`HookError::Os`] from an `std::io::Error` the standard
     /// library already captured (e.g. a failed file read), rather than one
-    /// read from `errno` here — more precise than [`HookError::os`] when the
-    /// failing call isn't a direct libc syscall wrapper.
+    /// read from `errno` / `GetLastError` here — more precise than
+    /// [`HookError::os`] when the failing call isn't a direct OS API wrapper.
     pub(crate) fn os_from(op: &'static str, source: std::io::Error) -> Self {
         HookError::Os { op, source }
     }
