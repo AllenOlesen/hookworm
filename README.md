@@ -19,6 +19,10 @@ platform-specific pieces confined to small modules.
 - **Typed detours** — `TypedHook<F>` wraps a hook with a function-pointer
   type and a typed `original()` accessor, so your detour can call the
   pre-hook behavior without `transmute`.
+- **Panic-safe detours** — `#[hookworm::detour]` wraps a detour's body in
+  `hookworm::hook::detour_guard`, returning `Default::default()` (or an
+  explicit `#[detour(fallback = ...)]`) instead of unwinding across the ABI
+  boundary on panic.
 - **Incremental instruction decoding** — reads exactly the bytes zydis
   needs, per instruction, rather than over-reading into adjacent pages.
 - **Flow-terminator detection** — refuses to hook functions too short to

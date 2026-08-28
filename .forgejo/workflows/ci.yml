@@ -75,7 +75,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Rustdoc
-        run: cargo doc --no-deps
+        run: |
+          cargo doc --no-deps
+          cargo doc -p hookworm-macros --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
 

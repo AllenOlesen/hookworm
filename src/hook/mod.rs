@@ -697,6 +697,27 @@ where
     }
 }
 
+#[cfg(test)]
+mod detour_macro_tests {
+    // Exercises `#[hookworm::detour]`'s generated `::hookworm::hook::detour_guard`
+    // path from inside the crate that defines it — this only resolves because of
+    // `extern crate self as hookworm;` in lib.rs. External consumers (including
+    // tests/detour_macro_test.rs) never need that line.
+    #[hookworm::detour]
+    extern "C" fn panics_on_negative(x: i32) -> i32 {
+        if x < 0 {
+            panic!("negative input");
+        }
+        x
+    }
+
+    #[test]
+    fn detour_macro_resolves_inside_own_crate() {
+        assert_eq!(panics_on_negative(5), 5);
+        assert_eq!(panics_on_negative(-1), 0); // caught panic, i32::default()
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Typed hook wrapper
 // -----------------------------------------------------------------------------
