@@ -23,6 +23,10 @@ platform-specific pieces confined to small modules.
   `hookworm::hook::detour_guard`, returning `Default::default()` (or an
   explicit `#[detour(fallback = ...)]`) instead of unwinding across the ABI
   boundary on panic.
+- **Ergonomic static detours** — `static_detour!` hides the
+  `static OnceLock<TypedHook<F>>` boilerplate and lets the detour be a
+  closure that can capture state, calling `.call(args)` to reach the
+  original.
 - **Incremental instruction decoding** — reads exactly the bytes zydis
   needs, per instruction, rather than over-reading into adjacent pages.
 - **Flow-terminator detection** — refuses to hook functions too short to
