@@ -29,8 +29,9 @@ pub fn page_size() -> Result<usize> {
 /// revert to exactly that, including on JIT pages that were already
 /// `PAGE_EXECUTE_READWRITE` rather than the `PAGE_EXECUTE_READ` ordinary code
 /// has. The flags are returned as `i32` for signature parity with the Unix
-/// module; they're actually `PAGE_PROTECTION_FLAGS` (u32) under the hood and
-/// get cast back on restore.
+/// module; they're actually `PAGE_PROTECTION_FLAGS` (u32) under the hood,
+/// converted with a checked `try_from` rather than a bare cast, and converted
+/// back the same way on restore.
 ///
 /// # Safety
 /// `address` must be a valid pointer into executable code memory.
@@ -50,7 +51,12 @@ pub unsafe fn make_writable(address: *mut u8, len: usize) -> Result<i32> {
     if ok == 0 {
         return Err(HookError::os("VirtualProtect (make writable)"));
     }
-    Ok(old_flags as i32)
+
+    // No documented PAGE_* protection constant sets bit 31, so this never fails in
+    // practice; checked explicitly rather than silently reinterpreting the bits with `as`.
+    i32::try_from(old_flags).map_err(|_| {
+        HookError::Internal("VirtualProtect reported a protection value that doesn't fit in i32")
+    })
 }
 
 /// Restore memory protection flags on the page(s) covering `[address, address + len)`.
@@ -61,8 +67,13 @@ pub unsafe fn restore_permissions(address: *mut u8, len: usize, flags: i32) -> R
     let page_len = page_size()?;
     let (page_ptr, total_len) = page_aligned_range(address, len, page_len)?;
 
+    // Mirrors the try_from in make_writable — flags only ever originates from there.
+    let flags = u32::try_from(flags).map_err(|_| {
+        HookError::Internal("protection value doesn't fit in PAGE_PROTECTION_FLAGS")
+    })?;
+
     let mut old_flags: PAGE_PROTECTION_FLAGS = 0;
-    let ok = unsafe { VirtualProtect(page_ptr.cast(), total_len, flags as u32, &mut old_flags) };
+    let ok = unsafe { VirtualProtect(page_ptr.cast(), total_len, flags, &mut old_flags) };
     if ok == 0 {
         return Err(HookError::os("VirtualProtect (restore)"));
     }
