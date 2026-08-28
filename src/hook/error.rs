@@ -33,7 +33,12 @@ pub enum HookError {
 
     /// The module is loaded but does not export the requested symbol.
     #[error("export '{export}' not found in module '{module}'")]
-    ExportNotFound { module: String, export: String },
+    ExportNotFound {
+        /// The module that was searched.
+        module: String,
+        /// The export name that wasn't found in it.
+        export: String,
+    },
 
     /// A name passed for symbol/export lookup contained an interior NUL byte and
     /// could not be converted to a C string.
@@ -48,9 +53,13 @@ pub enum HookError {
          {covered} bytes but need at least {needed}"
     )]
     PrologueTooShort {
+        /// The target function's entry point.
         address: usize,
+        /// The instruction mnemonic that terminated decoding.
         mnemonic: String,
+        /// How many prologue bytes were covered before hitting it.
         covered: usize,
+        /// How many bytes the hook stub needs.
         needed: usize,
     },
 
@@ -62,8 +71,11 @@ pub enum HookError {
          {len} but need at least {needed}"
     )]
     TargetTooShort {
+        /// The target function's entry point.
         address: usize,
+        /// The caller-supplied length of the target.
         len: usize,
+        /// How many bytes the hook stub needs.
         needed: usize,
     },
 
@@ -76,13 +88,20 @@ pub enum HookError {
     /// the bytes at `address` are not valid x86-64, or the target isn't a real
     /// function entry point.
     #[error("failed to decode instruction at {address:#x}: {detail}")]
-    Decode { address: usize, detail: String },
+    Decode {
+        /// Where decoding failed.
+        address: usize,
+        /// The decoder's failure reason.
+        detail: String,
+    },
 
     /// A raw code pointer / range failed validation before use. Match on `kind`
     /// to distinguish the failure modes without inspecting message text.
     #[error("invalid code range at {address:#x}: {kind}")]
     InvalidCodeRange {
+        /// The address that failed validation.
         address: usize,
+        /// Which validation check failed.
         kind: CodeRangeError,
     },
 
@@ -103,7 +122,9 @@ pub enum HookError {
     /// source `std::io::Error`.
     #[error("OS operation '{op}' failed")]
     Os {
+        /// The name of the failing operation (e.g. `"mprotect"`).
         op: &'static str,
+        /// The underlying `errno` / `GetLastError`.
         #[source]
         source: std::io::Error,
     },
@@ -119,7 +140,10 @@ pub enum HookError {
     /// proceeding on unknown state. `context` names which lock (e.g.
     /// `"write_code"` or `"TypedHook"`).
     #[error("internal lock '{context}' is poisoned by a prior panic")]
-    LockPoisoned { context: &'static str },
+    LockPoisoned {
+        /// Which lock was poisoned (e.g. `"write_code"` or `"TypedHook"`).
+        context: &'static str,
+    },
 
     /// The target's patch range `[address, address + len)` overlaps a range
     /// already claimed by another currently-installed hookworm hook. Installing
@@ -132,9 +156,13 @@ pub enum HookError {
          at {conflict_address:#x} (len {conflict_len})"
     )]
     OverlappingHook {
+        /// The target address that was being installed.
         address: usize,
+        /// The length of its patch range.
         len: usize,
+        /// The start of the already-installed hook's patch range.
         conflict_address: usize,
+        /// The length of the already-installed hook's patch range.
         conflict_len: usize,
     },
 }

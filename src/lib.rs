@@ -110,6 +110,9 @@
 //! install/uninstall/trampoline-allocation events; at `error`, unrecoverable
 //! failures inside `Drop` impls.
 
+#![warn(missing_docs)]
+
+/// The hook engine: [`hook::InlineHook`], [`hook::TypedHook`], and [`hook::HookError`].
 pub mod hook;
 
 #[cfg(doctest)]
