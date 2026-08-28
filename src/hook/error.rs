@@ -120,6 +120,23 @@ pub enum HookError {
     /// `"write_code"` or `"TypedHook"`).
     #[error("internal lock '{context}' is poisoned by a prior panic")]
     LockPoisoned { context: &'static str },
+
+    /// The target's patch range `[address, address + len)` overlaps a range
+    /// already claimed by another currently-installed hookworm hook. Installing
+    /// anyway would let one hook's `uninstall` restore bytes that clobber the
+    /// other's JMP stub. Only catches overlap between two hookworm-managed
+    /// targets in this process — see "Overlapping hooks" in
+    /// [`InlineHook`](crate::hook::InlineHook)'s rustdoc for what it can't see.
+    #[error(
+        "target at {address:#x} (len {len}) overlaps an already-installed hook \
+         at {conflict_address:#x} (len {conflict_len})"
+    )]
+    OverlappingHook {
+        address: usize,
+        len: usize,
+        conflict_address: usize,
+        conflict_len: usize,
+    },
 }
 
 /// The specific way a raw code pointer / range failed validation, carried by

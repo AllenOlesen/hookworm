@@ -133,11 +133,13 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 ///
 /// ## Overlapping hooks
 ///
-/// Two hooks whose patched prologues overlap will silently corrupt each other —
-/// uninstalling the first restores bytes that clobber the second hook's JMP. There is
-/// no global registry to detect this. Callers must ensure no two hook targets are
-/// within `overwrite_size` bytes of each other (in practice: don't hook two functions
-/// whose entry points are closer than ~24 bytes apart).
+/// Two hooks whose patched prologues overlap would silently corrupt each other —
+/// uninstalling the first restores bytes that clobber the second hook's JMP. Installing
+/// a target whose `[address, address + overwrite_size)` range overlaps an
+/// already-installed hookworm hook is rejected with [`HookError::OverlappingHook`]
+/// instead. This only sees other hookworm-managed targets in this process, though: it
+/// can't detect overlap with non-hookworm code sharing the same page — that's a
+/// separate, page-level hazard this registry doesn't address.
 ///
 /// ## Inlining
 ///
@@ -187,6 +189,13 @@ pub struct InlineHook {
     function_name: String,
     installed: bool,
     active: bool, // true: target routed to detour. false: routed to trampoline (runs original).
+    // Whether *this* hook currently owns a HOOK_REGISTRY reservation for target_address.
+    // Keyed separately from `installed`: reserve_range is claimed before write_code runs
+    // (see install_at), so a write failure can leave installed = false with the range
+    // still genuinely reserved by this hook — release must be driven by ownership, not
+    // installed state, or Drop/uninstall could release (or fail to release) a
+    // reservation that isn't theirs.
+    range_reserved: bool,
     overwrite_size: usize,
     target_address: *mut u8,
     detour_address: *const u8,
@@ -259,17 +268,25 @@ impl InlineHook {
         let prepared = arch::prepare_inline_hook(target, detour, target_len)?;
 
         // Construct with installed = false so Drop's fallback branch frees the trampoline
-        // if write_code fails below. `uninstall()` is only reachable once `installed = true`.
+        // if a later step fails. `uninstall()` is only reachable once `installed = true`.
         let mut hook = InlineHook {
             function_name: name.to_string(),
             installed: false,
             active: false,
+            range_reserved: false,
             target_address: target,
             detour_address: detour,
             trampoline_address: prepared.trampoline_address,
             trampoline_size: prepared.trampoline_size,
             overwrite_size: prepared.overwrite_size,
         };
+
+        // Claim the target range before writing to it, so a concurrent install on an
+        // overlapping range can't slip in between the check and the write. On failure,
+        // `hook` (still `installed = false`, `range_reserved = false`) is dropped by
+        // this early return, which frees the trampoline just allocated above.
+        reserve_range(target as usize, prepared.overwrite_size)?;
+        hook.range_reserved = true;
 
         write_code(target, &prepared.hook_bytes)?;
 
@@ -425,6 +442,9 @@ impl InlineHook {
             std::mem::replace(&mut self.trampoline_address, std::ptr::null()) as *mut u8;
         let trampoline_size = std::mem::replace(&mut self.trampoline_size, 0);
         self.installed = false;
+        if std::mem::take(&mut self.range_reserved) {
+            release_range(self.target_address as usize);
+        }
 
         unsafe { os::free_executable(trampoline_addr, trampoline_size) }?;
 
@@ -438,6 +458,7 @@ impl fmt::Debug for InlineHook {
             .field("function_name", &self.function_name)
             .field("installed", &self.installed)
             .field("active", &self.active)
+            .field("range_reserved", &self.range_reserved)
             .field("target_address", &self.target_address)
             .field("detour_address", &self.detour_address)
             .field("trampoline_address", &self.trampoline_address)
@@ -461,27 +482,42 @@ impl Drop for InlineHook {
             );
         }
 
-        // Free the trampoline only if the target is no longer patched to jump into it.
         // If `installed` is still true here, the uninstall() above failed to restore the
-        // original prologue: the target still holds a JMP into the trampoline, so freeing
+        // original prologue, and neither the range reservation nor the trampoline below
+        // should be released: the target still holds a JMP into the trampoline (freeing
         // it would turn the documented safe-disabled state into a jump to unmapped memory
-        // on the next call. Leak the mapping instead — a small, bounded leak beats a
-        // guaranteed fault. When the hook was never fully installed (or uninstall()
-        // succeeded), `installed` is false and this correctly reclaims the trampoline.
-        if !self.installed && !self.trampoline_address.is_null() && self.trampoline_size > 0 {
-            unsafe {
-                if let Err(e) =
-                    os::free_executable(self.trampoline_address as *mut u8, self.trampoline_size)
-                {
-                    log::error!(
-                        "failed to free trampoline for '{}': {:?}",
-                        self.function_name,
-                        e
-                    );
-                }
+        // on the next call), and the range is still, in effect, patched. When the hook was
+        // never fully installed (or uninstall() succeeded), `installed` is false and both
+        // are safe to release.
+        if !self.installed {
+            // range_reserved tracks whether *this* hook currently owns a registry
+            // reservation, independently of `installed`: a hook that reached uninstall()
+            // successfully already released it there (and cleared the flag), while one
+            // whose install failed after claiming the range but before write_code ran
+            // still owns it and must release it here. Gating on the flag rather than on
+            // `installed` alone matters because `release_range` is keyed by address —
+            // releasing a reservation this hook doesn't own would release someone else's.
+            if std::mem::take(&mut self.range_reserved) {
+                release_range(self.target_address as usize);
             }
-            self.trampoline_address = std::ptr::null();
-            self.trampoline_size = 0;
+
+            // Free the trampoline only if it was actually allocated.
+            if !self.trampoline_address.is_null() && self.trampoline_size > 0 {
+                unsafe {
+                    if let Err(e) = os::free_executable(
+                        self.trampoline_address as *mut u8,
+                        self.trampoline_size,
+                    ) {
+                        log::error!(
+                            "failed to free trampoline for '{}': {:?}",
+                            self.function_name,
+                            e
+                        );
+                    }
+                }
+                self.trampoline_address = std::ptr::null();
+                self.trampoline_size = 0;
+            }
         }
     }
 }
@@ -490,6 +526,57 @@ impl Drop for InlineHook {
 /// [`os`]) operates on whole pages, so two targets sharing a page could otherwise
 /// interleave their toggles and fault mid-write.
 static WRITE_CODE_LOCK: Mutex<()> = Mutex::new(());
+
+/// `[target_address, target_address + overwrite_size)` ranges currently claimed by an
+/// installed hookworm hook, keyed by target address. Checked at install time so two
+/// hookworm-managed targets can never overlap — see "Overlapping hooks" in
+/// [`InlineHook`]'s rustdoc for the corruption this prevents, and for what it can't
+/// see (non-hookworm code sharing the same page).
+static HOOK_REGISTRY: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Claim `[address, address + len)`, failing if it overlaps a range already claimed by
+/// another hook. The check and the claim happen under the same lock, so two concurrent
+/// installs can't both pass the check and then race to claim overlapping ranges.
+fn reserve_range(address: usize, len: usize) -> Result<()> {
+    let mut ranges = HOOK_REGISTRY.lock().map_err(|_| HookError::LockPoisoned {
+        context: "hook_registry",
+    })?;
+    // Overflow-safe: `address + len` was already validated by the decode path that
+    // computed `len` (`prepare_inline_hook` calls `validate_code_ptr` over the same
+    // range while decoding the prologue) before this function is ever called.
+    let end = address + len;
+    if let Some(&(conflict_address, conflict_len)) = ranges
+        .iter()
+        .find(|&&(existing, existing_len)| address < existing + existing_len && existing < end)
+    {
+        return Err(HookError::OverlappingHook {
+            address,
+            len,
+            conflict_address,
+            conflict_len,
+        });
+    }
+    ranges.push((address, len));
+    Ok(())
+}
+
+/// Release a previously claimed range, identified by its target address alone (a
+/// hookworm target address is claimed by at most one hook at a time). A no-op if the
+/// address isn't present — e.g. installation never got far enough to claim it.
+///
+/// Best-effort: a poisoned lock is logged and the range leaks rather than propagating
+/// an error, since by the time this runs the operation it guards (the target no longer
+/// being patched) has already happened. Losing the bookkeeping only risks a future
+/// install being rejected for a range that's actually free again — never silent
+/// corruption, so it doesn't need to fail closed the way `reserve_range` does.
+fn release_range(address: usize) {
+    match HOOK_REGISTRY.lock() {
+        Ok(mut ranges) => ranges.retain(|&(existing, _)| existing != address),
+        Err(_) => {
+            log::error!("hook registry lock poisoned; leaking the reservation at {address:#x}")
+        }
+    }
+}
 
 /// Write raw bytes to code memory.
 /// Uses a PermissionGuard to ensure the page is never left writable, even on panic or
@@ -1050,6 +1137,7 @@ mod drop_tests {
                 function_name: "regression".to_string(),
                 installed: true,
                 active: false, // skip disable() so uninstall() goes straight to the restore
+                range_reserved: false, // this test never calls reserve_range
                 overwrite_size: 14,
                 target_address: UNMAPPABLE_TARGET,
                 detour_address: std::ptr::null(),
@@ -1168,5 +1256,211 @@ mod write_code_concurrency_tests {
         unsafe {
             os::free_executable(page, 64).expect("failed to free executable page");
         }
+    }
+}
+
+#[cfg(test)]
+mod hook_registry_tests {
+    use super::*;
+
+    // HOOK_REGISTRY is a process-wide static shared by every test in this binary, so
+    // each test below releases everything it reserves (mirroring WRITE_CODE_LOCK's
+    // discipline) and the module relies on --test-threads=1 (see the CI workflow) to
+    // keep concurrently-running tests from observing each other's reservations.
+
+    #[test]
+    fn reserve_range_rejects_overlap_but_not_adjacency() {
+        reserve_range(0x1000, 0x0E).expect("first reservation should succeed");
+
+        // Second range starts inside the first.
+        let err = reserve_range(0x1005, 0x10).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HookError::OverlappingHook {
+                    address: 0x1005,
+                    len: 0x10,
+                    conflict_address: 0x1000,
+                    conflict_len: 0x0E,
+                }
+            ),
+            "expected OverlappingHook with the first range's fields, got {err:?}"
+        );
+
+        // Second range fully contains the first.
+        let err = reserve_range(0x0FF0, 0x30).unwrap_err();
+        assert!(
+            matches!(err, HookError::OverlappingHook { .. }),
+            "expected OverlappingHook, got {err:?}"
+        );
+
+        // Half-open boundary: a range starting exactly where the first ends doesn't
+        // overlap it.
+        reserve_range(0x100E, 0x0E).expect("adjacent, non-overlapping range should succeed");
+
+        release_range(0x1000);
+        release_range(0x100E);
+    }
+
+    #[test]
+    fn release_range_is_a_no_op_when_nothing_is_reserved() {
+        // Nothing reserved at this address in this test — must not panic or affect
+        // other entries.
+        release_range(0x2000);
+    }
+
+    #[test]
+    fn reserve_range_succeeds_again_after_release() {
+        reserve_range(0x3000, 0x0E).expect("first reservation should succeed");
+        release_range(0x3000);
+        reserve_range(0x3000, 0x0E).expect("range should be reservable again after release");
+        release_range(0x3000);
+    }
+
+    // Mirrors write_code_refuses_a_poisoned_lock: the registry lock is a process-wide
+    // static, so leaving it poisoned would strand every other test that touches it —
+    // hence the explicit clear_poison() at the end.
+    #[test]
+    fn reserve_range_refuses_a_poisoned_lock() {
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = HOOK_REGISTRY.lock().unwrap();
+            panic!("intentional poison for reserve_range_refuses_a_poisoned_lock");
+        });
+        assert!(poisoned.is_err(), "closure should have panicked");
+        assert!(HOOK_REGISTRY.is_poisoned());
+
+        let result = reserve_range(0x4000, 0x0E);
+        assert!(
+            matches!(
+                result,
+                Err(HookError::LockPoisoned {
+                    context: "hook_registry"
+                })
+            ),
+            "expected LockPoisoned, got {result:?}"
+        );
+
+        HOOK_REGISTRY.clear_poison();
+        reserve_range(0x4000, 0x0E).expect("reserve_range should succeed once the lock is cleared");
+        release_range(0x4000);
+    }
+
+    #[inline(never)]
+    extern "C" fn registry_test_target() -> u64 {
+        // Same shape as tests/hook_test.rs's define_target! macro: a chain of
+        // plain adds on a black_box-seeded local, long enough to hook and
+        // opaque enough that the optimizer can't fold repeated calls.
+        let seed: u64 = 0xAB;
+        let mut x: u64 = std::hint::black_box(seed);
+        x += 2;
+        x += 3;
+        x += 4;
+        x += 5;
+        x += 6;
+        x += 7;
+        x += 8;
+        std::hint::black_box(x) - (seed - 1)
+    }
+
+    extern "C" fn registry_test_detour() -> u64 {
+        0
+    }
+
+    // Proves install_at/uninstall/Drop are actually wired to the registry (not just
+    // that reserve_range/release_range work in isolation): a real install claims the
+    // target's address, uninstall releases it, and a hook dropped without uninstall
+    // releases it too.
+    #[test]
+    fn install_uninstall_and_drop_keep_the_registry_in_sync() {
+        let is_reserved = |address: usize| {
+            HOOK_REGISTRY
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(a, _)| a == address)
+        };
+
+        let target_address = registry_test_target as *const () as usize;
+        assert!(
+            !is_reserved(target_address),
+            "target should not be reserved before install"
+        );
+
+        let mut hook = unsafe {
+            InlineHook::install_at(
+                "registry_test_target",
+                registry_test_target as *mut u8,
+                registry_test_detour as *const u8,
+                None,
+            )
+        }
+        .expect("install should succeed");
+        assert!(
+            is_reserved(target_address),
+            "target should be reserved once installed"
+        );
+
+        hook.uninstall().expect("uninstall should succeed");
+        assert!(
+            !is_reserved(target_address),
+            "target should be released after uninstall"
+        );
+
+        // Re-install and drop without uninstalling — Drop's fallback cleanup should
+        // release the range the same way uninstall() does.
+        let hook = unsafe {
+            InlineHook::install_at(
+                "registry_test_target",
+                registry_test_target as *mut u8,
+                registry_test_detour as *const u8,
+                None,
+            )
+        }
+        .expect("re-install should succeed");
+        assert!(is_reserved(target_address));
+        drop(hook);
+        assert!(
+            !is_reserved(target_address),
+            "target should be released after Drop"
+        );
+    }
+
+    // Regression test: release_range is keyed by address alone, so Drop must only
+    // release a reservation this hook actually made (tracked via range_reserved) —
+    // never infer ownership from `installed` or `target_address` alone. A hook that
+    // never reserved anything (e.g. install failed before reserve_range ran, or the
+    // reservation belongs to a *different* hook at the same address) must not release
+    // an entry it doesn't own when dropped.
+    #[test]
+    fn drop_does_not_release_a_reservation_it_never_made() {
+        let address = 0x5000;
+        reserve_range(address, 0x0E).expect("reservation should succeed");
+
+        // A synthetic hook that was never installed and never reserved anything,
+        // constructed at the same target_address as the real reservation above.
+        let hook = InlineHook {
+            function_name: "unrelated".to_string(),
+            installed: false,
+            active: false,
+            range_reserved: false,
+            overwrite_size: 0x0E,
+            target_address: address as *mut u8,
+            detour_address: std::ptr::null(),
+            trampoline_address: std::ptr::null(),
+            trampoline_size: 0,
+        };
+        drop(hook);
+
+        let still_reserved = HOOK_REGISTRY
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(a, _)| a == address);
+        assert!(
+            still_reserved,
+            "Drop released a reservation this hook never owned"
+        );
+
+        release_range(address);
     }
 }
