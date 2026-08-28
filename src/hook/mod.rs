@@ -328,14 +328,18 @@ impl InlineHook {
         unsafe { Self::install_at(&name, target, detour, None) }
     }
 
+    /// The name this hook was installed under (see [`Self::install_at`]).
     pub fn function_name(&self) -> &str {
         &self.function_name
     }
 
+    /// Whether the target patch is currently applied.
     pub fn is_installed(&self) -> bool {
         self.installed
     }
 
+    /// Whether the target is currently routed to the detour (as opposed to
+    /// the trampoline, after [`Self::disable`]).
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -1056,6 +1060,7 @@ impl<F: Copy> TypedHook<F> {
         Ok(inner.is_active())
     }
 
+    /// The name this hook was installed under (see [`InlineHook::install_at`]).
     pub fn function_name(&self) -> &str {
         &self.name
     }
