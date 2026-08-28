@@ -289,7 +289,8 @@ fn test_uninstall_twice_returns_error() {
 #[test]
 fn test_hook_dropped_without_uninstall() {
     // Install a hook and then drop it without calling uninstall.
-    // The Drop impl should free the trampoline without crashing.
+    // Drop calls uninstall() internally, which restores the original prologue
+    // and frees the trampoline.
     {
         let _hook = install!(test_target_drop_without_uninstall);
 
@@ -301,10 +302,11 @@ fn test_hook_dropped_without_uninstall() {
         // _hook is dropped here
     }
 
-    // The trampoline should have been freed by Drop.
-    // We can't easily verify the memory was freed, but we can verify no crash occurred.
-    // Note: the function prologue is still patched (Drop only frees the trampoline,
-    // it does not restore original bytes), so we do not call the target again.
+    assert_eq!(
+        test_target_drop_without_uninstall(),
+        ORIGINAL_RESULT,
+        "Drop should have restored the original prologue"
+    );
 }
 
 #[test]
