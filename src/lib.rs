@@ -120,6 +120,10 @@ extern crate self as hookworm;
 /// The hook engine: [`hook::InlineHook`], [`hook::TypedHook`], and [`hook::HookError`].
 pub mod hook;
 
+// `#[macro_export]` hoists `static_detour!` to the crate root on its own;
+// this module doesn't need to be `pub`.
+mod macros;
+
 /// Wrap a detour function's body in [`hook::detour_guard`], catching a panic
 /// inside and returning a fallback value instead of unwinding across the
 /// (typically C) ABI boundary.
