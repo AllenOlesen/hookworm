@@ -514,12 +514,11 @@ fn test_typed_hook_install_at_raw_and_lifecycle() {
     );
 }
 
-// Regression coverage for #22: `enable`/`disable`/`uninstall` used to require
-// `&mut self`, which a `&'static Self` handed back by `install_into` (or read
-// back out of the `OnceLock` afterwards) can never provide — so a hook
-// installed the documented static-detour way could never be disabled or
-// uninstalled. This drives the full lifecycle through exactly that `&'static`
-// reference, not an owned variable, to prove the gap is closed.
+// A hook installed the documented static-detour way is only reachable through
+// the `&'static Self` that `install_into` hands back (or reads back out of the
+// `OnceLock`), so `enable`/`disable`/`uninstall` must work through a shared
+// reference. This drives the full lifecycle through exactly that `&'static`
+// reference, not an owned variable.
 define_target!(test_target_static_lifecycle);
 
 static STATIC_LIFECYCLE_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
@@ -570,9 +569,8 @@ fn test_typed_hook_lifecycle_through_static_reference() {
     );
 }
 
-// Regression coverage for the poison-recovery follow-up to #22: `enable` /
-// `disable` / `uninstall` / `is_installed` / `is_active` must refuse a
-// poisoned lock rather than silently proceeding on bookkeeping state a prior
+// `enable` / `disable` / `uninstall` / `is_installed` / `is_active` must refuse
+// a poisoned lock rather than silently proceeding on bookkeeping state a prior
 // panic may have left inconsistent. `as_inner()` and `function_name()` are
 // the deliberate exceptions -- they're read-only, so recovering is safe, and
 // `as_inner()` is the only way this test can force the poison in the first

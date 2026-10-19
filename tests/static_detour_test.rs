@@ -69,8 +69,8 @@ static_detour! {
     static CAPTURING_HOOK: extern "C" fn(x: i32) -> i32;
 }
 
-// The whole ergonomic point of #8 over a bare `extern "C" fn` detour: the
-// closure can capture and mutate state across calls.
+// The whole ergonomic point of `static_detour!` over a bare `extern "C" fn`
+// detour: the closure can capture and mutate state across calls.
 #[test]
 fn detour_closure_can_capture_state() {
     let baseline = black_box(capturing_target(black_box(10)));

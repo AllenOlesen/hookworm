@@ -320,10 +320,11 @@ write; a thread executing the target mid-patch can observe a partial
 JMP and branch to garbage. Best practice: install hooks during process
 startup before spawning workers; tear them down after joining.
 
-`TypedHook<F>` is `Send + Sync` only because its mutating methods require
-`&mut self`, so the borrow checker prevents the "racing enable/disable"
-pattern through a shared reference. The narrow invariant is documented
-in the type's rustdoc.
+`TypedHook<F>` is `Send + Sync` because an internal `Mutex` serializes its
+own bookkeeping, but that does not make its lifecycle methods safe to race:
+`enable` / `disable` / `uninstall` take `&self` and are `unsafe fn`, and the
+caller must still serialize them against the target executing elsewhere.
+The narrow invariant is documented in the type's rustdoc.
 
 Distinct hooks may still be installed/enabled/disabled/uninstalled
 concurrently from different threads, even when their targets share a code

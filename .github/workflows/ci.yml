@@ -1,0 +1,94 @@
+# GitHub Actions CI for hookworm.
+#
+# cmake and a C compiler are hard requirements: zydis builds a vendored C
+# library through its `cmake` build-dependency, so even `cargo check` needs
+# them. GitHub's ubuntu-latest image ships both.
+#
+# Do not set a global RUSTFLAGS here
+# ---------------------------------
+# `.cargo/config.toml` supplies `-C link-args=-rdynamic` through
+# `target.'cfg(target_os = "linux")'.rustflags`, which is what makes the test
+# binary's own symbols reachable via dlsym. Cargo treats the RUSTFLAGS
+# environment variable and config-file rustflags as *mutually exclusive*
+# sources, first match wins — so setting RUSTFLAGS at all silently discards
+# `-rdynamic` and makes test_resolve_symbol_returns_correct_address and
+# test_inline_hook_install_by_name fail with SymbolNotFound. Pass lint flags
+# per-command instead (`cargo clippy -- -D warnings`, and RUSTDOCFLAGS scoped
+# to the rustdoc step), never through the job environment.
+#
+# Toolchain pinning
+# -----------------
+# The toolchain floats to the newest stable, deliberately, to surface new
+# clippy lints early. Pin `dtolnay/rust-toolchain` to an explicit version
+# (e.g. `@1.90`) if the churn becomes annoying.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Lint and docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rustdoc
+        run: |
+          cargo doc --no-deps
+          cargo doc -p hookworm-macros --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: Test (debug)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --all-targets
+
+      # --test-threads=1 is mandatory: the library mutates raw process pages, and
+      # test isolation depends on running one page mutation at a time.
+      - name: Test
+        run: cargo test -- --test-threads=1
+
+      - name: Example harness
+        run: cargo run --example harness
+
+      - name: C consumer harness
+        run: ./capi/run.sh
+
+  release:
+    name: Test (release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --release -- --test-threads=1
+
+      - name: Example harness
+        run: cargo run --release --example harness

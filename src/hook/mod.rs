@@ -818,10 +818,9 @@ pub struct TypedHook<F> {
 // executing concurrently on another thread while its prologue is patched, nor
 // against a concurrent `uninstall()` freeing the trampoline while another
 // thread is mid-call through the pointer `original()` returned. Those hazards
-// already existed on `InlineHook` (see its "Threading" docs); the only thing
-// that changes here is that a shared `&TypedHook` — e.g. the `&'static Self`
-// `install_into` hands back — can now reach them at all, which used to be
-// impossible since the lifecycle methods needed `&mut self`. Callers must
+// exist on `InlineHook` too (see its "Threading" docs); the difference is that
+// a shared `&TypedHook` — e.g. the `&'static Self` `install_into` hands back —
+// can reach them, since the lifecycle methods take `&self`. Callers must
 // serialize hook operations and quiesce threads inside the target/trampoline,
 // exactly as `InlineHook` requires.
 unsafe impl<F> Send for TypedHook<F> {}
