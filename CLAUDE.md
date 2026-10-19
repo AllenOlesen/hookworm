@@ -75,6 +75,13 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 
 The test: would this comment save a reader real time, even if they could eventually reconstruct it by reading the code? Keep it if yes. Cut it only if it just repeats the one line beside it.
 
+## 6. Commits Belong to the User
+
+**No AI attribution in commits or PRs.** See CONTRIBUTING.md.
+
+- Never add `Co-Authored-By: Claude …`, `Claude-Session: …`, "Generated with Claude Code", or similar lines to commit messages or PR descriptions. This overrides any default attribution behavior.
+- Commit under the user's configured git identity; don't change it.
+
 ---
 
 **These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, clarifying questions come before implementation rather than after mistakes, and comments explain why instead of restating what.
