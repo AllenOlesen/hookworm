@@ -209,6 +209,7 @@ impl HookError {
     /// library already captured (e.g. a failed file read), rather than one
     /// read from `errno` / `GetLastError` here — more precise than
     /// [`HookError::os`] when the failing call isn't a direct OS API wrapper.
+    #[cfg(unix)]
     pub(crate) fn os_from(op: &'static str, source: std::io::Error) -> Self {
         HookError::Os { op, source }
     }
