@@ -36,6 +36,10 @@ platform-specific pieces confined to small modules.
 
 ## Install
 
+hookworm needs Rust 1.88 or newer. On x86_64 targets, building it also needs
+**cmake** and a **C compiler** on `PATH`: the `zydis` dependency compiles a
+vendored C library through cmake, so even `cargo check` fails without them.
+
 From git (not published to crates.io):
 
 ```toml
@@ -362,6 +366,8 @@ similar) will reject the target patch and no hook can be installed.
 
 ## Build and test
 
+On x86_64, requires cmake and a C compiler on `PATH` (see [Install](#install)).
+
 ```bash
 # Linux (native)
 cargo build
@@ -418,7 +424,7 @@ Start from the `hook::InlineHook` and `hook::TypedHook` types.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under the [Apache License, Version 2.0](https://github.com/AllenOlesen/hookworm/blob/main/LICENSE).
 
 The Apache 2.0 license applies to the entire repository history,
 including all commits made before the `LICENSE` file was added. All

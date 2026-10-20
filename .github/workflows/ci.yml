@@ -79,6 +79,18 @@ jobs:
       - name: C consumer harness
         run: ./capi/run.sh
 
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Keep in sync with workspace.package.rust-version in Cargo.toml.
+      - uses: dtolnay/rust-toolchain@1.88
+
+      - name: Check
+        run: cargo check --workspace --all-targets
+
   release:
     name: Test (release)
     runs-on: ubuntu-latest
