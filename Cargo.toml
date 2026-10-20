@@ -1,20 +1,24 @@
 [workspace]
 members = ["capi", "hookworm-macros"]
 
+[workspace.package]
+rust-version = "1.88"
+
 [package]
 name = "hookworm"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 license = "Apache-2.0"
 description = "Runtime inline function hooking for x86_64 Linux and Windows"
 repository = "https://github.com/AllenOlesen/hookworm"
 readme = "README.md"
 keywords = ["hook", "detour", "inline-hook", "trampoline", "x86_64"]
 categories = ["development-tools::debugging"]
-# Allowlist so repo tooling (CI, pre-commit, .cargo/config.toml, agent docs)
-# stays out of the published crate.
-include = ["/src", "/tests", "/examples", "/README.md", "/LICENSE"]
+# Ship only the library and its license. tests/ and examples/ stay out: their
+# Linux symbol-name checks need the -rdynamic flag from .cargo/config.toml,
+# which Cargo ignores outside this repo.
+include = ["/src", "/README.md", "/LICENSE"]
 
 [dependencies]
 log = "0.4"
