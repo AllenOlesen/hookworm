@@ -10,10 +10,14 @@ $lib = "..\target\debug"
 
 Write-Host "==> building cdylib"
 cargo build
+# ErrorActionPreference doesn't cover native commands; don't link stale artifacts.
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 # cargo emits the import library for a cdylib as `<name>.dll.lib` (older
-# toolchains) or `<name>.lib`; link against whichever exists.
-$importLib = Get-ChildItem $lib -Filter "hookworm_capi*.lib" | Select-Object -First 1
+# toolchains) or `<name>.lib`. Both can linger in a reused target dir, so take
+# the newest, which is the current toolchain's.
+$importLib = Get-ChildItem $lib -Filter "hookworm_capi*.lib" |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($null -eq $importLib) {
     throw "import library hookworm_capi*.lib not found in $lib"
 }
