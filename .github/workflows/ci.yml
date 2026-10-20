@@ -79,6 +79,32 @@ jobs:
       - name: C consumer harness
         run: ./capi/run.sh
 
+  # Mirrors `test` on x86_64-pc-windows-msvc, the runner's default host. The
+  # image ships Visual Studio Build Tools and cmake for zydis.
+  test-windows:
+    name: Test (debug, Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --all-targets
+
+      - name: Test
+        run: cargo test -- --test-threads=1
+
+      - name: Example harness
+        run: cargo run --example harness
+
+      # Puts MSVC's `cl` on PATH for the harness script; cargo finds the linker
+      # on its own and doesn't need this.
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: C consumer harness
+        run: ./capi/run.ps1
+
   msrv:
     name: MSRV (1.88)
     runs-on: ubuntu-latest
