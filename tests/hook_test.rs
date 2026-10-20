@@ -730,11 +730,11 @@ fn test_resolve_symbol_interior_nul_returns_invalid_name() {
 //
 // install_at_export routes through resolve_export_in (new cross-module lookup)
 // then install_at (already well-covered). We test resolve_export_in directly
-// rather than installing on a specific libc symbol — libc function sizes vary
-// across glibc versions and the ≥14-byte prologue requirement rejects some
-// leaf functions (e.g. glibc 2.38's `abs` is 12 bytes). The install path is
+// rather than installing on a specific system-library export — function sizes
+// vary across OS library versions and the ≥14-byte prologue requirement rejects
+// some leaf functions (e.g. glibc 2.38's `abs` is 12 bytes). The install path is
 // already proven by the existing install_at tests; what's new here is the
-// cross-module resolution, which we exercise explicitly.
+// cross-module resolution, which we exercise explicitly on each OS.
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -757,8 +757,8 @@ fn test_resolve_export_in_returns_libc_symbol_address() {
 fn test_resolve_export_in_unloaded_module_errors() {
     let result = hook::resolve_export_in("libdefinitely_not_loaded_xyzzy.so.99", "anything");
     assert!(
-        result.is_err(),
-        "resolve_export_in should fail when the module is not loaded"
+        matches!(result, Err(hook::HookError::ModuleNotLoaded(_))),
+        "expected ModuleNotLoaded, got {result:?}"
     );
 }
 
@@ -767,8 +767,8 @@ fn test_resolve_export_in_unloaded_module_errors() {
 fn test_resolve_export_in_missing_symbol_errors() {
     let result = hook::resolve_export_in("libc.so.6", "this_symbol_does_not_exist_xyzzy");
     assert!(
-        result.is_err(),
-        "resolve_export_in should fail when the symbol is not in the module"
+        matches!(result, Err(hook::HookError::ExportNotFound { .. })),
+        "expected ExportNotFound, got {result:?}"
     );
 }
 
@@ -805,7 +805,7 @@ fn test_resolve_export_in_missing_symbol_errors() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn test_install_at_export_unloaded_module_errors() {
     type DummyFn = extern "C" fn() -> i32;
@@ -813,17 +813,19 @@ fn test_install_at_export_unloaded_module_errors() {
         0
     }
 
+    #[cfg(target_os = "linux")]
+    let module = "libdefinitely_not_loaded_xyzzy.so.99";
+    #[cfg(windows)]
+    let module = "definitely_not_loaded_xyzzy.dll";
+
     let result = unsafe {
-        hook::TypedHook::<DummyFn>::install_at_export(
-            "libdefinitely_not_loaded_xyzzy.so.99",
-            "anything",
-            dummy_detour as DummyFn,
-        )
+        hook::TypedHook::<DummyFn>::install_at_export(module, "anything", dummy_detour as DummyFn)
     };
 
     assert!(
-        result.is_err(),
-        "install_at_export should fail when module is not loaded"
+        matches!(result, Err(hook::HookError::ModuleNotLoaded(_))),
+        "expected ModuleNotLoaded, got {:?}",
+        result.as_ref().err()
     );
 }
 
