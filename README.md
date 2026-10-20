@@ -40,11 +40,13 @@ hookworm needs Rust 1.88 or newer. On x86_64 targets, building it also needs
 **cmake** and a **C compiler** on `PATH`: the `zydis` dependency compiles a
 vendored C library through cmake, so even `cargo check` fails without them.
 
+From git (not published to crates.io):
+
 ```toml
 [dependencies]
-hookworm = "0.1"
-# Or, from git:
-# hookworm = { git = "https://github.com/AllenOlesen/hookworm" }
+hookworm = { git = "https://github.com/AllenOlesen/hookworm" }
+# Or, local path:
+# hookworm = { path = "../hookworm" }
 ```
 
 The package and library names are both `hookworm`:
