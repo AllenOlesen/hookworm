@@ -36,6 +36,10 @@ platform-specific pieces confined to small modules.
 
 ## Install
 
+Building hookworm needs **cmake** and a **C compiler** on `PATH`, in addition
+to a Rust toolchain (1.88 or newer): the `zydis` dependency compiles a vendored
+C library through cmake, so even `cargo check` fails without them.
+
 From git (not published to crates.io):
 
 ```toml
@@ -361,6 +365,8 @@ similar) will reject the target patch and no hook can be installed.
   affected — there's no body for the compiler to see.
 
 ## Build and test
+
+Requires cmake and a C compiler on `PATH` (see [Install](#install)).
 
 ```bash
 # Linux (native)
