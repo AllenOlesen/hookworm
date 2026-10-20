@@ -18,3 +18,12 @@ what you're submitting. Whatever tools you used, the contribution is yours:
   "Generated with …" lines, or other attribution for AI tools to commit
   messages or PR descriptions. The commit history records who is responsible
   for each change, and that's you.
+
+### Optional: agent skills
+
+The maintainer works with [Matt Pocock's skills](https://github.com/mattpocock/skills)
+for AI coding agents. They're not required, but if you use them, this repo is
+already configured: `docs/agents/` says where issues live and what the triage
+labels mean, and `CONTEXT.md` is the domain glossary. In Claude Code, install
+with `/plugin install mattpocock-skills`; for other agents, see the skills
+README. Start with `/ask-matt` if you're not sure which skill fits.
