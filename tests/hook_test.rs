@@ -814,6 +814,17 @@ fn test_resolve_export_in_missing_symbol_errors() {
     );
 }
 
+// The test binary exports nothing on Windows, so only the miss is checkable here.
+#[cfg(windows)]
+#[test]
+fn test_resolve_symbol_missing_symbol_errors() {
+    let result = hook::resolve_symbol("this_symbol_does_not_exist_xyzzy");
+    assert!(
+        matches!(result, Err(hook::HookError::SymbolNotFound(_))),
+        "expected SymbolNotFound, got {result:?}"
+    );
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn test_install_at_export_unloaded_module_errors() {
