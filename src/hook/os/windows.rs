@@ -197,7 +197,9 @@ pub fn resolve_export_in(module: &str, export: &str) -> Result<*mut u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
+    };
 
     fn protection_of(page: *const u8) -> PageFlags {
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -236,6 +238,31 @@ mod tests {
 
         assert_eq!(protection_of(first), PAGE_EXECUTE_READWRITE);
         assert_eq!(protection_of(second), PAGE_EXECUTE_READ);
+
+        unsafe { VirtualFree(first.cast(), 0, MEM_RELEASE) };
+    }
+
+    /// If VirtualProtect fails on a later page, pages it already changed must be put
+    /// back before the error is returned.
+    #[test]
+    fn write_code_rolls_back_when_a_later_page_fails() {
+        let page_len = page_size().expect("page_size");
+        let first =
+            unsafe { VirtualAlloc(std::ptr::null(), 2 * page_len, MEM_RESERVE, PAGE_NOACCESS) }
+                as *mut u8;
+        assert!(!first.is_null(), "VirtualAlloc reserve of two pages failed");
+        let committed =
+            unsafe { VirtualAlloc(first.cast(), page_len, MEM_COMMIT, PAGE_EXECUTE_READ) };
+        assert_eq!(committed, first.cast(), "committing the first page failed");
+
+        // The second page stays reserved but uncommitted, which VirtualProtect
+        // refuses (ERROR_INVALID_ADDRESS) without touching it.
+        let result = crate::hook::write_code(first.wrapping_add(page_len - 8), &[0x90; 16]);
+        assert!(
+            result.is_err(),
+            "write_code should fail on the uncommitted page"
+        );
+        assert_eq!(protection_of(first), PAGE_EXECUTE_READ);
 
         unsafe { VirtualFree(first.cast(), 0, MEM_RELEASE) };
     }
