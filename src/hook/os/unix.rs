@@ -1,6 +1,8 @@
-use super::common::page_aligned_range;
+use super::common::{page_aligned_range, page_starts};
 use crate::hook::error::{HookError, Result};
 use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 
 pub fn page_size() -> Result<usize> {
     // sysconf returns -1 (as c_long) on failure, setting errno. Check before casting,
@@ -12,20 +14,33 @@ pub fn page_size() -> Result<usize> {
     Ok(ret as usize)
 }
 
-/// Query the true current protection of the mapping containing `address` by parsing
-/// `/proc/self/maps`, so `make_writable` can restore a JIT page's actual R|W|X (or any
-/// other combination) instead of assuming the R|X that ordinary compiled code has.
-///
-/// Applying the result across a whole page-aligned range assumes that range doesn't
-/// straddle two mappings with different protections — true for any real function entry
-/// point, since a 14-byte patch straddling two mappings would mean the function itself
-/// is split across them.
-fn query_protection(address: *mut u8) -> Result<i32> {
-    let maps = std::fs::read_to_string("/proc/self/maps")
-        .map_err(|e| HookError::os_from("read /proc/self/maps", e))?;
-    let target = address as usize;
+/// A page's `PROT_*` protection flags.
+pub type PageFlags = i32;
 
-    for line in maps.lines() {
+/// Query the current protection of each page in `pages` (ascending page addresses)
+/// from `/proc/self/maps`, the only place Linux reports it, so a JIT page's actual
+/// R|W|X (or any other combination) can be restored instead of an assumed R|X.
+///
+/// Reads line by line and stops at the mapping holding the last page, so a process
+/// with a huge map doesn't pay for the whole file on every patch.
+fn query_protection(pages: &[usize]) -> Result<Vec<PageFlags>> {
+    let maps =
+        File::open("/proc/self/maps").map_err(|e| HookError::os_from("open /proc/self/maps", e))?;
+    let mut maps = BufReader::new(maps);
+    let mut line = String::new();
+    let mut flags = Vec::with_capacity(pages.len());
+
+    while flags.len() < pages.len() {
+        line.clear();
+        let read = maps
+            .read_line(&mut line)
+            .map_err(|e| HookError::os_from("read /proc/self/maps", e))?;
+        if read == 0 {
+            return Err(HookError::Internal(
+                "address not found in any /proc/self/maps mapping",
+            ));
+        }
+
         let mut fields = line.splitn(3, ' ');
         let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
             continue;
@@ -39,9 +54,6 @@ fn query_protection(address: *mut u8) -> Result<i32> {
         ) else {
             continue;
         };
-        if target < start || target >= end {
-            continue;
-        }
 
         let perms = perms.as_bytes();
         if perms.len() < 3 {
@@ -49,34 +61,40 @@ fn query_protection(address: *mut u8) -> Result<i32> {
                 "malformed /proc/self/maps permissions field",
             ));
         }
-        let mut flags = 0;
+        let mut mapping_flags = 0;
         if perms[0] == b'r' {
-            flags |= PROT_READ;
+            mapping_flags |= PROT_READ;
         }
         if perms[1] == b'w' {
-            flags |= PROT_WRITE;
+            mapping_flags |= PROT_WRITE;
         }
         if perms[2] == b'x' {
-            flags |= PROT_EXEC;
+            mapping_flags |= PROT_EXEC;
         }
-        return Ok(flags);
+
+        // One mapping may hold several of the pages.
+        while let Some(&page) = pages.get(flags.len())
+            && start <= page
+            && page < end
+        {
+            flags.push(mapping_flags);
+        }
     }
 
-    Err(HookError::Internal(
-        "address not found in any /proc/self/maps mapping",
-    ))
+    Ok(flags)
 }
 
-/// Make the page(s) covering `address` through `address + len` writable.
-/// Returns the actual original protection flags, queried from `/proc/self/maps`,
-/// so the caller can restore them exactly — including on JIT pages that were
-/// already R|W|X.
+/// Make the page(s) covering `[address, address + len)` writable.
+/// Returns each page's start address with its original protection, queried from
+/// `/proc/self/maps`, so `restore_permissions` can give every page back exactly
+/// what it had — including JIT pages that were already R|W|X.
 ///
 /// # Safety
 /// `address` must be a valid pointer into executable code memory.
-pub unsafe fn make_writable(address: *mut u8, len: usize) -> Result<i32> {
-    let original_flags = query_protection(address)?;
+pub unsafe fn make_writable(address: *mut u8, len: usize) -> Result<Vec<(usize, PageFlags)>> {
     let page_len = page_size()?;
+    let pages = page_starts(address, len, page_len)?;
+    let original_flags = query_protection(&pages)?;
     let (page_ptr, total_len) = page_aligned_range(address, len, page_len)?;
 
     let ret = unsafe {
@@ -90,23 +108,24 @@ pub unsafe fn make_writable(address: *mut u8, len: usize) -> Result<i32> {
         return Err(HookError::os("mprotect (make writable)"));
     }
 
-    Ok(original_flags)
+    Ok(pages.into_iter().zip(original_flags).collect())
 }
 
-/// Restore memory protection flags on the page(s) covering `address` through `address + len`.
+/// Give each page back the protection `make_writable` recorded for it. Attempts
+/// every page even if one fails, and returns the first failure.
 ///
 /// # Safety
-/// `address` must be a valid pointer.
-pub unsafe fn restore_permissions(address: *mut u8, len: usize, flags: i32) -> Result<()> {
+/// Every page must be one `make_writable` returned.
+pub unsafe fn restore_permissions(pages: &[(usize, PageFlags)]) -> Result<()> {
     let page_len = page_size()?;
-    let (page_ptr, total_len) = page_aligned_range(address, len, page_len)?;
-
-    let ret = unsafe { libc::mprotect(page_ptr.cast(), total_len, flags) };
-    if ret != 0 {
-        return Err(HookError::os("mprotect (restore)"));
+    let mut result = Ok(());
+    for &(page, flags) in pages {
+        let ret = unsafe { libc::mprotect(page as *mut libc::c_void, page_len, flags) };
+        if ret != 0 && result.is_ok() {
+            result = Err(HookError::os("mprotect (restore)"));
+        }
     }
-
-    Ok(())
+    result
 }
 
 /// Allocate a region of executable memory and copy `data` into it.
@@ -254,15 +273,15 @@ mod tests {
         let rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
         let patch = [0xC3u8; 4]; // arbitrary bytes to exercise the writable window
 
-        let original_flags = unsafe { make_writable(ptr, patch.len()) }.expect("make_writable");
+        let original = unsafe { make_writable(ptr, patch.len()) }.expect("make_writable");
         assert_eq!(
-            original_flags, rwx,
+            original,
+            [(ptr as usize, rwx)],
             "should report the JIT page's true R|W|X protection, not assume R|X"
         );
 
         unsafe { std::ptr::copy_nonoverlapping(patch.as_ptr(), ptr, patch.len()) };
-        unsafe { restore_permissions(ptr, patch.len(), original_flags) }
-            .expect("restore_permissions");
+        unsafe { restore_permissions(&original) }.expect("restore_permissions");
 
         let written = unsafe { std::slice::from_raw_parts(ptr, patch.len()) };
         assert_eq!(
@@ -271,12 +290,43 @@ mod tests {
         );
 
         // Query real OS state after restore, independent of what make_writable reported.
-        let restored = query_protection(ptr).expect("query_protection after restore");
+        let restored = query_protection(&[ptr as usize]).expect("query_protection after restore");
         assert_eq!(
-            restored, rwx,
+            restored,
+            [rwx],
             "restore left the JIT page downgraded instead of R|W|X"
         );
 
         unsafe { libc::munmap(ptr.cast(), page_len) };
+    }
+
+    /// A write straddling two pages with different protections must give each page
+    /// back its own protection, not copy the first page's onto both.
+    #[test]
+    fn write_code_restores_each_page_to_its_own_protection() {
+        let page_len = page_size().expect("page_size");
+        let rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
+        let rx = PROT_READ | PROT_EXEC;
+        let first = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * page_len,
+                rwx,
+                MAP_PRIVATE | MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(first, libc::MAP_FAILED, "mmap of two RWX pages failed");
+        let first = first as *mut u8;
+        let second = first.wrapping_add(page_len);
+        assert_eq!(unsafe { libc::mprotect(second.cast(), page_len, rx) }, 0);
+
+        crate::hook::write_code(second.wrapping_sub(8), &[0x90; 16]).expect("write_code");
+
+        let restored = query_protection(&[first as usize, second as usize]).expect("query");
+        assert_eq!(restored, [rwx, rx]);
+
+        unsafe { libc::munmap(first.cast(), 2 * page_len) };
     }
 }

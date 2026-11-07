@@ -16,9 +16,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// Ensures that code memory cannot be left writable if the caller returns early, panics,
 /// or forgets to restore.
 struct PermissionGuard {
-    address: *mut u8,
-    len: usize,
-    original_flags: i32,
+    // Each page's start address and the protection to give it back. Emptied once
+    // restored, so Drop doesn't restore a second time.
+    pages: Vec<(usize, os::PageFlags)>,
 }
 
 impl PermissionGuard {
@@ -28,33 +28,26 @@ impl PermissionGuard {
     /// `address` must be a valid pointer into executable code memory, and
     /// `[address, address + len)` must lie within a single allocation.
     unsafe fn make_writable(address: *mut u8, len: usize) -> Result<Self> {
-        let original_flags = unsafe { os::make_writable(address, len) }?;
-        Ok(PermissionGuard {
-            address,
-            len,
-            original_flags,
-        })
+        let pages = unsafe { os::make_writable(address, len) }?;
+        Ok(PermissionGuard { pages })
     }
 
     /// Restore permissions explicitly, consuming the guard and returning any error.
     /// Prefer this over letting Drop run so restore failures can be observed by the caller.
-    fn restore(self) -> Result<()> {
-        let result =
-            unsafe { os::restore_permissions(self.address, self.len, self.original_flags) };
-        // Prevent Drop from restoring a second time.
-        std::mem::forget(self);
-        result
+    fn restore(mut self) -> Result<()> {
+        let pages = std::mem::take(&mut self.pages);
+        unsafe { os::restore_permissions(&pages) }
     }
 }
 
 impl Drop for PermissionGuard {
     fn drop(&mut self) {
-        if let Err(e) =
-            unsafe { os::restore_permissions(self.address, self.len, self.original_flags) }
+        if !self.pages.is_empty()
+            && let Err(e) = unsafe { os::restore_permissions(&self.pages) }
         {
             log::error!(
-                "PermissionGuard: failed to restore permissions at {:p}: {:?}",
-                self.address,
+                "PermissionGuard: failed to restore permissions at {:#x}: {:?}",
+                self.pages[0].0,
                 e
             );
         }
