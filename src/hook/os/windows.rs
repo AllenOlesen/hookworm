@@ -1,6 +1,7 @@
 use super::common::page_starts;
 use crate::hook::error::{HookError, Result};
 use std::ffi::c_void;
+use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -143,31 +144,29 @@ pub unsafe fn free_executable(ptr: *mut u8, _len: usize) -> Result<()> {
     Ok(())
 }
 
-/// Resolve a symbol by name in the current process's main module (equivalent to
-/// `GetProcAddress(GetModuleHandle(NULL), name)`). To hook a symbol in a specific
-/// DLL, use `InlineHook::install_at` with an address obtained via manual
-/// `GetModuleHandleW` + `GetProcAddress`.
-pub fn resolve_symbol(func_name: &str) -> Result<*mut u8> {
-    let lib = libloading::os::windows::Library::this()
-        .map_err(|_| HookError::os("GetModuleHandleExW"))?;
-
-    let c_string_name = std::ffi::CString::new(func_name)
-        .map_err(|_| HookError::InvalidName(func_name.to_string()))?;
-    let c_string_name = c_string_name.as_bytes_with_nul();
-
-    // FARPROC is Option<unsafe extern "system" fn() -> isize>; None means the symbol
-    // isn't exported. `into_raw` hands us that Option directly so we can distinguish
-    // "not found" cleanly from any other load error.
-    let sym: libloading::os::windows::Symbol<unsafe extern "system" fn() -> isize> = unsafe {
-        lib.get(c_string_name)
-            .map_err(|_| HookError::SymbolNotFound(func_name.to_string()))?
-    };
-    let farproc = sym.into_raw();
-    let func_addr = farproc.ok_or_else(|| HookError::SymbolNotFound(func_name.to_string()))?;
-
+/// `GetProcAddress(module, name)`, or `None` if `module` doesn't export `name`.
+fn get_proc_address(module: HMODULE, name: &str) -> Result<Option<*mut u8>> {
+    // Export names are ASCII / narrow (PCSTR). CString forbids interior nulls
+    // and ensures the trailing null GetProcAddress requires.
+    let name_c =
+        std::ffi::CString::new(name).map_err(|_| HookError::InvalidName(name.to_string()))?;
+    let farproc = unsafe { GetProcAddress(module, name_c.as_ptr().cast()) };
     // Function pointer → raw pointer. Route through usize to stay on the supported
     // cast path (Rust permits `fn as usize` and `usize as *mut _`).
-    Ok(func_addr as usize as *mut u8)
+    Ok(farproc.map(|f| f as usize as *mut u8))
+}
+
+/// Resolve a symbol by name in the current process's main module (equivalent to
+/// `GetProcAddress(GetModuleHandleW(NULL), name)`). To hook a symbol in a specific
+/// DLL, use [`resolve_export_in`].
+pub fn resolve_symbol(func_name: &str) -> Result<*mut u8> {
+    // A null module name yields the handle of the process's own executable.
+    let handle = unsafe { GetModuleHandleW(std::ptr::null()) };
+    if handle.is_null() {
+        return Err(HookError::os("GetModuleHandleW"));
+    }
+    get_proc_address(handle, func_name)?
+        .ok_or_else(|| HookError::SymbolNotFound(func_name.to_string()))
 }
 
 /// Resolve a named export of a specific loaded module.
@@ -186,21 +185,13 @@ pub fn resolve_export_in(module: &str, export: &str) -> Result<*mut u8> {
         return Err(HookError::ModuleNotLoaded(module.to_string()));
     }
 
-    // Export names are ASCII / narrow (PCSTR). CString forbids interior nulls
-    // and ensures the trailing null GetProcAddress requires.
-    let export_c =
-        std::ffi::CString::new(export).map_err(|_| HookError::InvalidName(export.to_string()))?;
-    let farproc = unsafe { GetProcAddress(handle, export_c.as_ptr().cast()) };
-    let f = farproc.ok_or_else(|| HookError::ExportNotFound {
+    let func_addr = get_proc_address(handle, export)?.ok_or_else(|| HookError::ExportNotFound {
         module: module.to_string(),
         export: export.to_string(),
     })?;
 
-    log::debug!(
-        "resolved export '{module}!{export}' @ {f:p}",
-        f = f as *const u8
-    );
-    Ok(f as usize as *mut u8)
+    log::debug!("resolved export '{module}!{export}' @ {func_addr:p}");
+    Ok(func_addr)
 }
 
 #[cfg(test)]

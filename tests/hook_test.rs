@@ -354,8 +354,8 @@ define_target!(test_target_typed_hook);
 static TYPED_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
 
 extern "C" fn typed_detour_adds_one_to_original() -> u64 {
-    // Call the original through the trampoline and add 1. This is the canonical
-    // "observe and modify" pattern that Option A unblocks.
+    // Call the original through the trampoline and add 1: the canonical
+    // "observe and modify" pattern.
     let original = TYPED_HOOK.get().expect("TYPED_HOOK not set").original();
     original() + 1
 }
@@ -840,13 +840,13 @@ fn test_install_at_export_unloaded_module_errors() {
 
 // Success-path coverage for install_at_export: we can't point it at the test
 // binary itself (dlopen(RTLD_NOLOAD) never matches the main executable, and
-// glibc refuses to dlopen a PIE executable a second time — both verified by
-// hand), and hooking a real libc export risks the exact prologue-length /
-// live-internal-use flakiness the resolve_export_in tests above deliberately
-// avoid. Instead we compile a tiny cdylib on the fly (rustc reads the source
-// from stdin, mirroring the approach libloading's own test suite uses for the
-// same problem) and load it as a genuine second shared object, which dlopen
-// accepts and RTLD_NOLOAD can then find.
+// glibc refuses to dlopen a PIE executable a second time), and hooking a real
+// libc export risks the exact prologue-length / live-internal-use flakiness the
+// resolve_export_in tests above deliberately avoid. Instead we compile a tiny
+// cdylib on the fly (rustc reads the source from stdin, mirroring the approach
+// libloading's own test suite uses for the same problem) and load it as a
+// genuine second shared object, which dlopen accepts and RTLD_NOLOAD can then
+// find.
 
 #[cfg(target_os = "linux")]
 fn install_at_export_fixture_path() -> &'static std::path::Path {

@@ -905,14 +905,7 @@ impl<F: Copy> TypedHook<F> {
         Self::assert_f_is_pointer_sized();
         let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
         let inner = unsafe { InlineHook::install_at(name, target, detour_ptr, target_len) }?;
-        let name = inner.function_name().to_string();
-        let trampoline = AtomicPtr::new(inner.trampoline() as *mut u8);
-        Ok(TypedHook {
-            name,
-            inner: Mutex::new(inner),
-            trampoline,
-            _sig: PhantomData,
-        })
+        Ok(Self::from_inner(inner))
     }
 
     /// Install a typed hook on a named export of a specific loaded module.
@@ -933,9 +926,18 @@ impl<F: Copy> TypedHook<F> {
     /// the install-path errors from [`InlineHook::install_at`].
     pub unsafe fn install_at_export(module: &str, export: &str, detour: F) -> Result<Self> {
         Self::assert_f_is_pointer_sized();
-        let target = os::resolve_export_in(module, export)?;
-        let name = format!("{module}!{export}");
-        unsafe { Self::install_at_raw(&name, target, detour, None) }
+        let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
+        let inner = unsafe { InlineHook::install_at_export(module, export, detour_ptr) }?;
+        Ok(Self::from_inner(inner))
+    }
+
+    fn from_inner(inner: InlineHook) -> Self {
+        TypedHook {
+            name: inner.function_name().to_string(),
+            trampoline: AtomicPtr::new(inner.trampoline() as *mut u8),
+            inner: Mutex::new(inner),
+            _sig: PhantomData,
+        }
     }
 
     /// Install a typed hook and place it into `slot` in a single call, returning a
