@@ -20,8 +20,8 @@ pub type Result<T> = core::result::Result<T, HookError>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HookError {
-    /// A symbol name could not be resolved in the searched scope (main module
-    /// for [`resolve_symbol`](crate::hook::resolve_symbol)).
+    /// A symbol name could not be resolved in the scope
+    /// [`resolve_symbol`](crate::hook::resolve_symbol) searches.
     #[error("symbol '{0}' not found")]
     SymbolNotFound(String),
 
@@ -79,9 +79,13 @@ pub enum HookError {
         needed: usize,
     },
 
-    /// A displaced prologue instruction uses RIP-relative addressing and cannot
-    /// be relocated into the trampoline. Typical of tail-call thunks.
-    #[error("instruction '{0}' uses RIP-relative addressing and cannot be relocated")]
+    /// A displaced prologue instruction has a relative operand (a relative jump or
+    /// call, including conditional jumps, or a RIP-relative memory operand), and
+    /// such instructions aren't relocated into the trampoline.
+    #[error(
+        "instruction '{0}' has a relative operand (jump, call, or RIP-relative address) \
+         and cannot be relocated"
+    )]
     NotRelocatable(String),
 
     /// An instruction could not be decoded while reading the target's prologue —
@@ -145,7 +149,7 @@ pub enum HookError {
         context: &'static str,
     },
 
-    /// The target's patch range `[address, address + len)` overlaps a range
+    /// The range `[address, address + len)` being installed overlaps a range
     /// already claimed by another currently-installed hookworm hook. Installing
     /// anyway would let one hook's `uninstall` restore bytes that clobber the
     /// other's JMP stub. Only catches overlap between two hookworm-managed
@@ -158,7 +162,8 @@ pub enum HookError {
     OverlappingHook {
         /// The target address that was being installed.
         address: usize,
-        /// The length of its patch range.
+        /// The length of the range that was checked: the full patch range, or
+        /// the JMP stub's length when the overlap was caught before decoding.
         len: usize,
         /// The start of the already-installed hook's patch range.
         conflict_address: usize,
@@ -209,8 +214,8 @@ impl HookError {
     /// library already captured (e.g. a failed file read), rather than one
     /// read from `errno` / `GetLastError` here — more precise than
     /// [`HookError::os`] when the failing call isn't a direct OS API wrapper.
-    // Only the unix backend has a std-captured error to wrap today.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    // Only the Linux backend has a std-captured error to wrap today.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn os_from(op: &'static str, source: std::io::Error) -> Self {
         HookError::Os { op, source }
     }

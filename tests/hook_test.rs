@@ -208,7 +208,7 @@ fn test_double_install_returns_error() {
         "first hook was not called"
     );
 
-    // Second install on the same target should error — the prologue is already patched
+    // Second install on the same target must be rejected by the hook registry.
     let result = unsafe {
         hook::InlineHook::install_at(
             "test_target_double_install",
@@ -217,15 +217,10 @@ fn test_double_install_returns_error() {
             None,
         )
     };
-    // The already-written JMP stub is a flow terminator, so the engine rejects
-    // the re-install as "prologue too short" — assert the concrete variant, which
-    // the typed error makes possible (previously only a string was available).
+    let err = result.unwrap_err();
     assert!(
-        matches!(
-            result.unwrap_err(),
-            hook::HookError::PrologueTooShort { .. }
-        ),
-        "second install should fail with PrologueTooShort"
+        matches!(err, hook::HookError::OverlappingHook { .. }),
+        "second install should fail with OverlappingHook, got {err:?}"
     );
 }
 
@@ -359,8 +354,7 @@ define_target!(test_target_typed_hook);
 static TYPED_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
 
 extern "C" fn typed_detour_adds_one_to_original() -> u64 {
-    // Call the original through the trampoline and add 1. This is the canonical
-    // "observe and modify" pattern that Option A unblocks.
+    // The canonical "observe and modify" pattern.
     let original = TYPED_HOOK.get().expect("TYPED_HOOK not set").original();
     original() + 1
 }
@@ -389,7 +383,6 @@ fn test_typed_hook_detour_can_call_original() {
 
 define_target!(test_target_install_into);
 define_target!(test_target_install_into_double_first);
-define_target!(test_target_install_into_double_second);
 
 static INSTALL_INTO_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
 static INSTALL_INTO_DOUBLE_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
@@ -433,13 +426,13 @@ fn test_typed_hook_install_into_double_install_errors() {
 
     assert_eq!(test_target_install_into_double_first(), HOOKED_RESULT);
 
-    // Use a distinct target for the second attempt so its drop-on-failure
-    // uninstall doesn't touch the first hook's prologue.
+    // Reuse the already-hooked target: the full slot must be rejected before
+    // install is attempted, or this would fail with OverlappingHook instead.
     let err = unsafe {
         hook::TypedHook::install_into(
             &INSTALL_INTO_DOUBLE_HOOK,
-            "test_target_install_into_double_second",
-            test_target_install_into_double_second as TypedTargetFn,
+            "test_target_install_into_double_first",
+            test_target_install_into_double_first as TypedTargetFn,
             install_into_detour as TypedTargetFn,
         )
     }
@@ -455,10 +448,38 @@ fn test_typed_hook_install_into_double_install_errors() {
         HOOKED_RESULT,
         "first hook should remain live after second install_into failure"
     );
-    assert_eq!(
-        test_target_install_into_double_second(),
-        ORIGINAL_RESULT,
-        "second target should be restored after dropped hook uninstalled it"
+}
+
+define_target!(test_target_install_at_export_into_full_slot);
+
+static INSTALL_AT_EXPORT_INTO_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
+
+#[test]
+fn test_typed_hook_install_at_export_into_full_slot_errors_before_lookup() {
+    unsafe {
+        hook::TypedHook::install_into(
+            &INSTALL_AT_EXPORT_INTO_HOOK,
+            "test_target_install_at_export_into_full_slot",
+            test_target_install_at_export_into_full_slot as TypedTargetFn,
+            install_into_detour as TypedTargetFn,
+        )
+    }
+    .expect("first install_into should succeed");
+
+    // The module isn't loaded, so a lookup would fail with ModuleNotLoaded; the
+    // full slot must be rejected first.
+    let err = unsafe {
+        hook::TypedHook::install_at_export_into(
+            &INSTALL_AT_EXPORT_INTO_HOOK,
+            "hookworm_definitely_not_loaded_xyzzy",
+            "nope",
+            install_into_detour as TypedTargetFn,
+        )
+    }
+    .expect_err("install_at_export_into on a full slot should fail");
+    assert!(
+        matches!(err, hook::HookError::SlotInitialized),
+        "expected SlotInitialized, got {err:?}"
     );
 }
 
@@ -567,6 +588,26 @@ fn test_typed_hook_lifecycle_through_static_reference() {
         ORIGINAL_RESULT,
         "original was not restored after uninstalling through the static reference"
     );
+}
+
+// After uninstall the trampoline is freed, so there is no valid F to hand back.
+define_target!(test_target_original_after_uninstall);
+
+#[test]
+#[should_panic(expected = "TypedHook::original() called after uninstall")]
+fn test_typed_hook_original_panics_after_uninstall() {
+    let hook = unsafe {
+        hook::TypedHook::<TypedTargetFn>::install_at_raw(
+            "test_target_original_after_uninstall",
+            test_target_original_after_uninstall as *mut u8,
+            install_into_detour as TypedTargetFn,
+            None,
+        )
+    }
+    .expect("install_at_raw failed");
+    unsafe { hook.uninstall() }.expect("uninstall failed");
+
+    let _ = hook.original();
 }
 
 // `enable` / `disable` / `uninstall` / `is_installed` / `is_active` must refuse
@@ -703,7 +744,6 @@ fn test_inline_hook_install_by_name() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn test_resolve_symbol_missing_symbol_errors() {
     let result = hook::resolve_symbol("this_symbol_does_not_exist_xyzzy");
@@ -728,12 +768,12 @@ fn test_resolve_symbol_interior_nul_returns_invalid_name() {
 // Cross-module export resolution (install_at_export machinery)
 // ---------------------------------------------------------------------------
 //
-// install_at_export routes through resolve_export_in (new cross-module lookup)
+// install_at_export routes through resolve_export_in (cross-module lookup)
 // then install_at (already well-covered). We test resolve_export_in directly
 // rather than installing on a specific system-library export — function sizes
 // vary across OS library versions and the ≥14-byte prologue requirement rejects
 // some leaf functions (e.g. glibc 2.38's `abs` is 12 bytes). The install path is
-// already proven by the existing install_at tests; what's new here is the
+// already proven by the existing install_at tests; what these add is the
 // cross-module resolution, which we exercise explicitly on each OS.
 
 #[cfg(target_os = "linux")]
@@ -831,13 +871,13 @@ fn test_install_at_export_unloaded_module_errors() {
 
 // Success-path coverage for install_at_export: we can't point it at the test
 // binary itself (dlopen(RTLD_NOLOAD) never matches the main executable, and
-// glibc refuses to dlopen a PIE executable a second time — both verified by
-// hand), and hooking a real libc export risks the exact prologue-length /
-// live-internal-use flakiness the resolve_export_in tests above deliberately
-// avoid. Instead we compile a tiny cdylib on the fly (rustc reads the source
-// from stdin, mirroring the approach libloading's own test suite uses for the
-// same problem) and load it as a genuine second shared object, which dlopen
-// accepts and RTLD_NOLOAD can then find.
+// glibc refuses to dlopen a PIE executable a second time), and hooking a real
+// libc export risks the exact prologue-length / live-internal-use flakiness the
+// resolve_export_in tests above deliberately avoid. Instead we compile a tiny
+// cdylib on the fly (rustc reads the source from stdin, mirroring the approach
+// libloading's own test suite uses for the same problem) and load it as a
+// genuine second shared object, which dlopen accepts and RTLD_NOLOAD can then
+// find.
 
 #[cfg(target_os = "linux")]
 fn install_at_export_fixture_path() -> &'static std::path::Path {

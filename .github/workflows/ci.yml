@@ -68,10 +68,8 @@ jobs:
       - name: Build
         run: cargo build --all-targets
 
-      # --test-threads=1 is mandatory: the library mutates raw process pages, and
-      # test isolation depends on running one page mutation at a time.
       - name: Test
-        run: cargo test -- --test-threads=1
+        run: cargo test
 
       - name: Example harness
         run: cargo run --example harness
@@ -107,7 +105,7 @@ jobs:
         run: cargo build --all-targets
 
       - name: Test
-        run: cargo test -- --test-threads=1
+        run: cargo test
 
       - name: Example harness
         run: cargo run --example harness
@@ -140,7 +138,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Test
-        run: cargo test --release -- --test-threads=1
+        run: cargo test --release
+
+      - name: Example harness
+        run: cargo run --release --example harness
+
+  # Mirrors `release` on Windows. Optimization reshapes the target prologues the
+  # hook overwrites, so the optimized Windows build needs its own run.
+  release-windows:
+    name: Test (release, Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Test
+        run: cargo test --release
 
       - name: Example harness
         run: cargo run --release --example harness

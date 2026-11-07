@@ -39,6 +39,15 @@ pub(super) fn page_aligned_range(
     Ok((first_page as *mut u8, total_len))
 }
 
+/// Start address of every page covering `[address, address + len)`, in ascending order.
+pub(super) fn page_starts(address: *mut u8, len: usize, page_len: usize) -> Result<Vec<usize>> {
+    let (first_page, total_len) = page_aligned_range(address, len, page_len)?;
+    Ok((0..total_len)
+        .step_by(page_len)
+        .map(|offset| first_page as usize + offset)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +114,13 @@ mod tests {
             page_aligned_range(address as *mut u8, 48, PAGE).expect("should succeed");
         assert_eq!(page_ptr as usize, PAGE * 2);
         assert_eq!(total_len, PAGE * 2);
+    }
+
+    #[test]
+    fn page_starts_lists_each_covered_page() {
+        let one = page_starts((PAGE * 3 + 100) as *mut u8, 16, PAGE).expect("should succeed");
+        assert_eq!(one, [PAGE * 3]);
+        let two = page_starts((PAGE * 3 - 16) as *mut u8, 48, PAGE).expect("should succeed");
+        assert_eq!(two, [PAGE * 2, PAGE * 3]);
     }
 }

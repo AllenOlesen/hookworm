@@ -15,8 +15,8 @@ const MAX_X86_64_INSTR_LEN: usize = 15;
 ///
 /// Excludes conditional jumps (execution can still fall through) and INT3 / NOP
 /// (often appear mid-function as debugger breaks or alignment padding, not
-/// termination). Tail-call JMPs are caught both here and by the RIP-relative check
-/// in generate_trampoline — either rejection is fine.
+/// termination). Tail-call JMPs are caught both here and by the relative-operand
+/// check in generate_trampoline — either rejection is fine.
 fn is_flow_terminator(mnemonic: Mnemonic) -> bool {
     matches!(
         mnemonic,
@@ -79,6 +79,10 @@ const JMP_STUB: [u8; 6] = [
     0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, // jmp [rip+0]
          // PTR to function goes here
 ];
+
+/// Length of the patch [`generate_abs_jmp`] produces, and so the minimum
+/// `overwrite_size` of any hook.
+pub const JMP_LEN: usize = JMP_STUB.len() + size_of::<usize>();
 
 fn get_original_instructions(
     target_address: *const u8,
@@ -197,7 +201,7 @@ pub fn prepare_inline_hook(
     let hook_bytes = generate_abs_jmp(detour_address);
 
     let (orig_instructions, offset) =
-        get_original_instructions(target_address, hook_bytes.len(), target_len)?;
+        get_original_instructions(target_address, JMP_LEN, target_len)?;
 
     let (trampoline_address, overwrite_size, trampoline_size) =
         generate_trampoline(target_address, orig_instructions, offset)?;
@@ -232,6 +236,21 @@ mod tests {
         }
 
         unsafe { os::free_executable(target, code.len()) }.expect("failed to free executable page");
+    }
+
+    #[test]
+    fn get_original_instructions_rejects_a_prologue_that_returns_before_the_stub_fits() {
+        let mut bytes = vec![0x31u8, 0xC0, 0xC3]; // xor eax, eax; ret
+        bytes.extend(std::iter::repeat_n(0x90u8, MAX_X86_64_INSTR_LEN + JMP_LEN));
+        match get_original_instructions(bytes.as_ptr(), JMP_LEN, None) {
+            Err(HookError::PrologueTooShort {
+                covered, needed, ..
+            }) => assert_eq!((covered, needed), (3, JMP_LEN)),
+            other => panic!(
+                "expected PrologueTooShort, got {:?}",
+                other.map(|(_, covered)| covered)
+            ),
+        }
     }
 
     #[test]

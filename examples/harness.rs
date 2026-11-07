@@ -10,10 +10,9 @@
 //! ```
 //!
 //! The core lifecycle (install / disable / enable / uninstall, plus the typed
-//! observe-and-forward pattern) runs everywhere. Symbol-by-name and
-//! cross-module export resolution are exercised only where the platform makes a
-//! process's own symbols reachable (Linux, via the `-rdynamic` flag configured
-//! in `.cargo/config.toml`); on other targets those steps are skipped and noted.
+//! observe-and-forward pattern) runs everywhere. Cross-module export resolution
+//! (`resolve_export_in` against libc, looked up by its Linux soname) runs only
+//! on Linux; on other targets that step is skipped and noted.
 
 use hookworm::hook::{self, TypedHook};
 use std::sync::OnceLock;
@@ -196,9 +195,8 @@ fn main() {
     }
 }
 
-/// Symbol-by-name and cross-module export resolution. These only work where the
-/// process exposes its own dynamic symbols and a system C library is loadable by
-/// soname, so they're gated to Linux; elsewhere they're reported as skipped.
+/// Cross-module export resolution. It looks libc up by its Linux soname, so it's
+/// gated to Linux; elsewhere it's reported as skipped.
 #[cfg(target_os = "linux")]
 fn symbol_checks(r: &mut Report) {
     // resolve_export_in against a stable libc export.
@@ -225,8 +223,8 @@ fn symbol_checks(r: &mut Report) {
     // Not a failure — just not exercised on this target. Recorded as a pass so
     // the summary reflects that the harness ran to completion.
     r.check(
-        "symbol resolution (skipped)",
+        "export resolution (skipped)",
         true,
-        "not exercised on this OS; see .cargo/config.toml note",
+        "the libc soname lookup is Linux-only",
     );
 }

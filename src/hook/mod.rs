@@ -4,6 +4,7 @@ mod os;
 pub use error::{CodeRangeError, HookError, Result};
 use std::fmt;
 use std::marker::PhantomData;
+use std::ops::Deref;
 use std::ptr::copy_nonoverlapping;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -15,45 +16,38 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// Ensures that code memory cannot be left writable if the caller returns early, panics,
 /// or forgets to restore.
 struct PermissionGuard {
-    address: *mut u8,
-    len: usize,
-    original_flags: i32,
+    // Each page's start address and the protection to give it back. Emptied once
+    // restored, so Drop doesn't restore a second time.
+    pages: Vec<(usize, os::PageFlags)>,
 }
 
 impl PermissionGuard {
     /// Make `[address, address + len)` writable and return a guard that restores it.
     ///
     /// # Safety
-    /// `address` must be a valid pointer into executable code memory, and
-    /// `[address, address + len)` must lie within a single allocation.
+    /// `address` must be a valid pointer into executable code memory, and every page
+    /// covering `[address, address + len)` must be mapped.
     unsafe fn make_writable(address: *mut u8, len: usize) -> Result<Self> {
-        let original_flags = unsafe { os::make_writable(address, len) }?;
-        Ok(PermissionGuard {
-            address,
-            len,
-            original_flags,
-        })
+        let pages = unsafe { os::make_writable(address, len) }?;
+        Ok(PermissionGuard { pages })
     }
 
     /// Restore permissions explicitly, consuming the guard and returning any error.
     /// Prefer this over letting Drop run so restore failures can be observed by the caller.
-    fn restore(self) -> Result<()> {
-        let result =
-            unsafe { os::restore_permissions(self.address, self.len, self.original_flags) };
-        // Prevent Drop from restoring a second time.
-        std::mem::forget(self);
-        result
+    fn restore(mut self) -> Result<()> {
+        let pages = std::mem::take(&mut self.pages);
+        unsafe { os::restore_permissions(&pages) }
     }
 }
 
 impl Drop for PermissionGuard {
     fn drop(&mut self) {
-        if let Err(e) =
-            unsafe { os::restore_permissions(self.address, self.len, self.original_flags) }
+        if !self.pages.is_empty()
+            && let Err(e) = unsafe { os::restore_permissions(&self.pages) }
         {
             log::error!(
-                "PermissionGuard: failed to restore permissions at {:p}: {:?}",
-                self.address,
+                "PermissionGuard: failed to restore permissions at {:#x}: {:?}",
+                self.pages[0].0,
                 e
             );
         }
@@ -117,13 +111,16 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 ///
 /// # Symbol resolution scope
 ///
-/// [`InlineHook::install`] and [`resolve_symbol`] look up names in the main module
-/// only:
-/// - Linux: `dlsym(RTLD_DEFAULT, name)`
-/// - Windows: `GetProcAddress(GetModuleHandleW(NULL), name)`
+/// [`InlineHook::install`] and [`resolve_symbol`] search a different scope on each
+/// platform:
+/// - Linux: the global symbol scope — the main executable, then every library
+///   loaded `RTLD_GLOBAL` (its dependencies, such as libc, included), in load
+///   order. `resolve_symbol("malloc")` typically finds libc's `malloc`. A library
+///   you `dlopen` yourself defaults to `RTLD_LOCAL` and isn't searched.
+/// - Windows: the main module only, `GetProcAddress(GetModuleHandleW(NULL), name)`.
 ///
-/// To hook a symbol in a specific shared library / DLL, resolve the address yourself
-/// (`dlopen` + `dlsym`, or `LoadLibrary` + `GetProcAddress`) and pass it to
+/// To hook a symbol in a specific shared library / DLL, use
+/// [`InlineHook::install_at_export`], or resolve the address yourself and pass it to
 /// [`InlineHook::install_at`].
 ///
 /// # Unsupported use cases
@@ -151,6 +148,14 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// crate, plus, under LTO, callers in a dependent crate that hooks a function from
 /// this one. A target reached only through dynamic linking (a loaded DLL or shared
 /// object) isn't affected — there's no body for the compiler to see.
+///
+/// ## Jumps back into the prologue
+///
+/// Install checks only the instructions it displaces, not the rest of the target. If
+/// later code branches back to an address inside `[target + 1, target +
+/// overwrite_size)` — a loop whose head sits in the first ~14 bytes, for example —
+/// that branch lands in the middle of the JMP stub once the hook is installed, and
+/// runs garbage. `install` still succeeds.
 ///
 /// ## Threading
 ///
@@ -205,7 +210,7 @@ pub struct InlineHook {
 
 impl InlineHook {
     /// Install a hook by symbol name. Resolves the target via
-    /// [`resolve_symbol`] (main-module lookup on both Linux and Windows) then
+    /// [`resolve_symbol`] (see ["Symbol resolution scope"](InlineHook#symbol-resolution-scope)) then
     /// delegates to [`Self::install_at`].
     ///
     /// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
@@ -216,8 +221,9 @@ impl InlineHook {
     /// address only crashes when the hooked function is called.
     ///
     /// # Errors
-    /// Returns `Err` if symbol lookup fails, the target's prologue can't be safely
-    /// hooked (too short, RIP-relative instructions, unmapped pages), executable
+    /// Returns `Err` if symbol lookup fails, the target overlaps an already-installed
+    /// hook ([`HookError::OverlappingHook`]), the target's prologue can't be safely
+    /// hooked (too short, or it contains relative instructions), executable
     /// memory for the trampoline can't be allocated, or writing the hook stub fails.
     pub unsafe fn install(name: &str, detour: *const u8) -> Result<Self> {
         let target = resolve_symbol(name)?;
@@ -252,15 +258,23 @@ impl InlineHook {
     /// when the hooked function is called.
     ///
     /// # Errors
-    /// Returns `Err` if the target's prologue can't be safely hooked (too short,
-    /// RIP-relative instructions, unmapped pages), executable memory for the trampoline
-    /// can't be allocated, or writing the hook stub fails.
+    /// Returns `Err` if the target overlaps an already-installed hook
+    /// ([`HookError::OverlappingHook`]), the target's prologue can't be safely hooked
+    /// (too short, or it contains relative instructions), executable memory for the
+    /// trampoline can't be allocated, or writing the hook stub fails.
     pub unsafe fn install_at(
         name: &str,
         target: *mut u8,
         detour: *const u8,
         target_len: Option<usize>,
     ) -> Result<Self> {
+        // An already-hooked target starts with a JMP stub, which decodes as a
+        // too-short prologue, so check the registry before decoding to report the
+        // real problem. JMP_LEN is the minimum overwrite_size, so any overlap found
+        // here is one reserve_range (still the authoritative check) would find too.
+        validate_code_ptr(target, arch::JMP_LEN)?;
+        ensure_unclaimed(target as usize, arch::JMP_LEN)?;
+
         // Prepare the hook: decode instructions, build trampoline, generate JMP bytes.
         // prepare_inline_hook only reads from the target (R|X is sufficient) and allocates
         // its own executable memory for the trampoline — no write to target yet,
@@ -538,16 +552,15 @@ static WRITE_CODE_LOCK: Mutex<()> = Mutex::new(());
 /// see (non-hookworm code sharing the same page).
 static HOOK_REGISTRY: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-/// Claim `[address, address + len)`, failing if it overlaps a range already claimed by
-/// another hook. The check and the claim happen under the same lock, so two concurrent
-/// installs can't both pass the check and then race to claim overlapping ranges.
-fn reserve_range(address: usize, len: usize) -> Result<()> {
-    let mut ranges = HOOK_REGISTRY.lock().map_err(|_| HookError::LockPoisoned {
+fn lock_registry() -> Result<MutexGuard<'static, Vec<(usize, usize)>>> {
+    HOOK_REGISTRY.lock().map_err(|_| HookError::LockPoisoned {
         context: "hook_registry",
-    })?;
-    // Overflow-safe: `address + len` was already validated by the decode path that
-    // computed `len` (`prepare_inline_hook` calls `validate_code_ptr` over the same
-    // range while decoding the prologue) before this function is ever called.
+    })
+}
+
+/// Fail if `[address, address + len)` overlaps a claimed range. `address + len` must
+/// not overflow, which `validate_code_ptr` accepting the range guarantees.
+fn check_unclaimed(ranges: &[(usize, usize)], address: usize, len: usize) -> Result<()> {
     let end = address + len;
     if let Some(&(conflict_address, conflict_len)) = ranges
         .iter()
@@ -560,6 +573,24 @@ fn reserve_range(address: usize, len: usize) -> Result<()> {
             conflict_len,
         });
     }
+    Ok(())
+}
+
+/// Fail if `[address, address + len)` overlaps a range already claimed by another hook,
+/// without claiming it. The range must have passed `validate_code_ptr`.
+fn ensure_unclaimed(address: usize, len: usize) -> Result<()> {
+    check_unclaimed(&lock_registry()?, address, len)
+}
+
+/// Claim `[address, address + len)`, failing if it overlaps a range already claimed by
+/// another hook. The check and the claim happen under the same lock, so two concurrent
+/// installs can't both pass the check and then race to claim overlapping ranges.
+///
+/// The range must have passed `validate_code_ptr`; `install_at` meets this because
+/// `prepare_inline_hook` validates the decoded prologue range.
+fn reserve_range(address: usize, len: usize) -> Result<()> {
+    let mut ranges = lock_registry()?;
+    check_unclaimed(&ranges, address, len)?;
     ranges.push((address, len));
     Ok(())
 }
@@ -584,8 +615,7 @@ fn release_range(address: usize) {
 
 /// Write raw bytes to code memory.
 /// Uses a PermissionGuard to ensure the page is never left writable, even on panic or
-/// early return. The guard's Drop will restore permissions on a best-effort basis if
-/// the explicit restore fails.
+/// early return.
 ///
 /// A post-copy permission restore failure does **not** fail the call:
 /// `copy_nonoverlapping` is infallible, so by the time restore runs the write is
@@ -612,13 +642,13 @@ fn write_code(dest: *mut u8, src: &[u8]) -> Result<()> {
 
 /// Resolve a symbol name to its address in the current process.
 ///
-/// Searches the main module only (`dlsym(RTLD_DEFAULT, ...)` on unix,
-/// `GetProcAddress(GetModuleHandleW(NULL), ...)` on Windows). For symbols in
-/// specific shared libraries / DLLs, resolve the address yourself and pass it
-/// to [`InlineHook::install_at`].
+/// On Linux, searches the global symbol scope (the main executable and every
+/// `RTLD_GLOBAL` library, in load order); on Windows, the main module only. See
+/// ["Symbol resolution scope"](InlineHook#symbol-resolution-scope). For symbols in
+/// a specific shared library / DLL, use [`resolve_export_in`].
 ///
 /// # Errors
-/// Returns `Err` if the symbol is not found in the main module or if `func_name`
+/// Returns `Err` if the symbol is not found in the searched scope or if `func_name`
 /// contains an interior null byte (can't be converted to a C string).
 pub fn resolve_symbol(func_name: &str) -> Result<*mut u8> {
     let func_addr = os::resolve_symbol(func_name)?;
@@ -848,6 +878,10 @@ impl<F: Copy> TypedHook<F> {
     /// pointer-sized function pointer type — the const assert below enforces the
     /// size, but call-convention compatibility is the caller's responsibility.
     ///
+    /// No `F` that [`Self::original`] returns may be called after the hook is
+    /// uninstalled or dropped: both free the trampoline it points into, and
+    /// dropping the hook is safe code. `F` is `Copy`, so this covers every copy.
+    ///
     /// # Errors
     /// Same as [`InlineHook::install_at`].
     pub unsafe fn install(name: &str, target: F, detour: F) -> Result<Self> {
@@ -880,14 +914,7 @@ impl<F: Copy> TypedHook<F> {
         Self::assert_f_is_pointer_sized();
         let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
         let inner = unsafe { InlineHook::install_at(name, target, detour_ptr, target_len) }?;
-        let name = inner.function_name().to_string();
-        let trampoline = AtomicPtr::new(inner.trampoline() as *mut u8);
-        Ok(TypedHook {
-            name,
-            inner: Mutex::new(inner),
-            trampoline,
-            _sig: PhantomData,
-        })
+        Ok(Self::from_inner(inner))
     }
 
     /// Install a typed hook on a named export of a specific loaded module.
@@ -908,18 +935,27 @@ impl<F: Copy> TypedHook<F> {
     /// the install-path errors from [`InlineHook::install_at`].
     pub unsafe fn install_at_export(module: &str, export: &str, detour: F) -> Result<Self> {
         Self::assert_f_is_pointer_sized();
-        let target = os::resolve_export_in(module, export)?;
-        let name = format!("{module}!{export}");
-        unsafe { Self::install_at_raw(&name, target, detour, None) }
+        let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
+        let inner = unsafe { InlineHook::install_at_export(module, export, detour_ptr) }?;
+        Ok(Self::from_inner(inner))
+    }
+
+    fn from_inner(inner: InlineHook) -> Self {
+        TypedHook {
+            name: inner.function_name().to_string(),
+            trampoline: AtomicPtr::new(inner.trampoline() as *mut u8),
+            inner: Mutex::new(inner),
+            _sig: PhantomData,
+        }
     }
 
     /// Install a typed hook and place it into `slot` in a single call, returning a
     /// reference to the now-live hook inside the [`OnceLock`]. Collapses the common
     /// two-line `install` + `slot.set(...).map_err(...)` pattern.
     ///
-    /// If `slot` already contains a hook the freshly-built hook is dropped, which
-    /// uninstalls the target patch via `InlineHook::drop`. Treat a double-install as
-    /// a programming error; no previously-installed hook inside `slot` is disturbed.
+    /// If `slot` already contains a hook, this fails without touching the target.
+    /// Treat a double-install as a programming error; the hook already inside
+    /// `slot` is not disturbed.
     ///
     /// The returned `&'static Self` supports the full lifecycle: [`Self::enable`],
     /// [`Self::disable`], and [`Self::uninstall`] all take `&self`.
@@ -936,9 +972,7 @@ impl<F: Copy> TypedHook<F> {
         target: F,
         detour: F,
     ) -> Result<&'static Self> {
-        let hook = unsafe { Self::install(name, target, detour) }?;
-        slot.set(hook).map_err(|_| HookError::SlotInitialized)?;
-        Ok(slot.get().expect("slot was just set"))
+        Self::install_into_slot(slot, || unsafe { Self::install(name, target, detour) })
     }
 
     /// Install a typed hook on a named export and place it into `slot` in a single
@@ -958,7 +992,21 @@ impl<F: Copy> TypedHook<F> {
         export: &str,
         detour: F,
     ) -> Result<&'static Self> {
-        let hook = unsafe { Self::install_at_export(module, export, detour) }?;
+        Self::install_into_slot(slot, || unsafe {
+            Self::install_at_export(module, export, detour)
+        })
+    }
+
+    /// Run `install` only if `slot` is empty, so a full slot never has its
+    /// would-be target patched and then unpatched.
+    fn install_into_slot(
+        slot: &'static OnceLock<Self>,
+        install: impl FnOnce() -> Result<Self>,
+    ) -> Result<&'static Self> {
+        if slot.get().is_some() {
+            return Err(HookError::SlotInitialized);
+        }
+        let hook = install()?;
         slot.set(hook).map_err(|_| HookError::SlotInitialized)?;
         Ok(slot.get().expect("slot was just set"))
     }
@@ -981,7 +1029,14 @@ impl<F: Copy> TypedHook<F> {
     /// target's original displaced instructions and resumes the function past
     /// the hook — i.e. invokes the pre-hook behavior from inside your detour.
     ///
-    /// Valid as long as the hook is installed; dangling after `uninstall()`.
+    /// The returned pointer is valid only while the hook stays installed: it dangles
+    /// after [`Self::uninstall`] or once the hook is dropped. See [`Self::install`]'s
+    /// Safety section.
+    ///
+    /// # Panics
+    /// If the hook has been uninstalled: the trampoline is freed by then, so
+    /// there is no function to return. Check [`Self::is_installed`] first when
+    /// the hook's state isn't known.
     pub fn original(&self) -> F {
         // Compile-time assert that F is pointer-sized (function pointers are on
         // every target this library supports). If someone parameterizes
@@ -990,6 +1045,12 @@ impl<F: Copy> TypedHook<F> {
         Self::assert_f_is_pointer_sized();
 
         let tramp = self.trampoline.load(Ordering::Acquire);
+        // A successful `uninstall` nulls the cache, and a null fn pointer is UB
+        // to even construct, so this must be checked before the transmute.
+        assert!(
+            !tramp.is_null(),
+            "hookworm: TypedHook::original() called after uninstall"
+        );
         // Safety: `F` is pointer-sized (checked above) and the caller supplied
         // a matching function pointer type at install time. transmute_copy
         // only copies min(size_of::<F>, size_of::<*const u8>) bytes, which the
@@ -1039,7 +1100,8 @@ impl<F: Copy> TypedHook<F> {
     /// mapping. If another thread is concurrently executing through the
     /// function pointer [`Self::original`] returned, freeing it out from under
     /// that call is a use-after-free of executable memory. The caller must
-    /// ensure no such call is in flight anywhere.
+    /// ensure no such call is in flight anywhere, and that no copy of that
+    /// pointer is called afterwards.
     ///
     /// # Errors
     /// Same as [`Self::enable`], plus the errors [`InlineHook::uninstall`] returns.
@@ -1087,11 +1149,12 @@ impl<F: Copy> TypedHook<F> {
 
     /// Escape hatch: access the underlying untyped [`InlineHook`].
     ///
-    /// Returns a `MutexGuard` rather than a plain reference, since the
+    /// Returns a lock guard rather than a plain reference, since the
     /// lifecycle methods above need `&self` to be reachable through a shared
-    /// static. Don't call [`Self::enable`], [`Self::disable`], or
-    /// [`Self::uninstall`] while the guard is alive — `std::sync::Mutex` is
-    /// not reentrant and doing so deadlocks.
+    /// static. Don't call [`Self::enable`], [`Self::disable`],
+    /// [`Self::uninstall`], [`Self::is_installed`], or [`Self::is_active`] while
+    /// the guard is alive — `std::sync::Mutex` is not reentrant and doing so
+    /// deadlocks.
     ///
     /// Unlike the lifecycle and query methods, this recovers from a poisoned
     /// lock instead of failing: it hands out read access to whatever
@@ -1107,12 +1170,32 @@ impl<F: Copy> TypedHook<F> {
     /// [`HookError::LockPoisoned`] for the rest of the hook's life; only
     /// dropping it (which restores the target directly, bypassing the lock)
     /// recovers.
-    pub fn as_inner(&self) -> MutexGuard<'_, InlineHook> {
+    ///
+    /// Access is read-only:
+    ///
+    /// ```no_run
+    /// # use hookworm::hook::TypedHook;
+    /// fn installed(hook: &TypedHook<extern "C" fn()>) -> bool {
+    ///     hook.as_inner().is_installed()
+    /// }
+    /// ```
+    ///
+    /// [`InlineHook`]'s `&mut self` lifecycle methods are safe to call, so mutable
+    /// access here would let safe code skip the `unsafe` contract on this type's
+    /// own lifecycle methods:
+    ///
+    /// ```compile_fail,E0596
+    /// # use hookworm::hook::TypedHook;
+    /// fn sneak_uninstall(hook: &TypedHook<extern "C" fn()>) {
+    ///     let _ = hook.as_inner().uninstall();
+    /// }
+    /// ```
+    pub fn as_inner(&self) -> impl Deref<Target = InlineHook> + fmt::Debug + '_ {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod drop_tests {
     use super::*;
 
@@ -1251,7 +1334,7 @@ mod write_code_concurrency_tests {
     // WRITE_CODE_LOCK is a process-wide static, so leaving it poisoned would strand
     // every other test in this binary that calls write_code (the test above
     // included) — hence the explicit clear_poison() at the end. This is also why
-    // the test relies on --test-threads=1 (see the CI workflow's rationale): a
+    // tests run one at a time (RUST_TEST_THREADS in .cargo/config.toml): a
     // concurrently-running test could observe the lock poisoned during the brief
     // window before it's cleared.
     #[test]
@@ -1290,8 +1373,7 @@ mod hook_registry_tests {
 
     // HOOK_REGISTRY is a process-wide static shared by every test in this binary, so
     // each test below releases everything it reserves (mirroring WRITE_CODE_LOCK's
-    // discipline) and the module relies on --test-threads=1 (see the CI workflow) to
-    // keep concurrently-running tests from observing each other's reservations.
+    // discipline) and reserves addresses no other test uses.
 
     #[test]
     fn reserve_range_rejects_overlap_but_not_adjacency() {
