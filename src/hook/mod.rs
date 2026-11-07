@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::copy_nonoverlapping;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// RAII guard that makes a code region writable and restores its original permissions on drop.
 /// If `restore()` is called explicitly, its result is returned to the caller; otherwise the
@@ -262,6 +262,13 @@ impl InlineHook {
         detour: *const u8,
         target_len: Option<usize>,
     ) -> Result<Self> {
+        // An already-hooked target starts with a JMP stub, which decodes as a
+        // too-short prologue, so check the registry before decoding to report the
+        // real problem. JMP_LEN is the minimum overwrite_size, so any overlap found
+        // here is one reserve_range (still the authoritative check) would find too.
+        validate_code_ptr(target, arch::JMP_LEN)?;
+        ensure_unclaimed(target as usize, arch::JMP_LEN)?;
+
         // Prepare the hook: decode instructions, build trampoline, generate JMP bytes.
         // prepare_inline_hook only reads from the target (R|X is sufficient) and allocates
         // its own executable memory for the trampoline — no write to target yet,
@@ -539,16 +546,15 @@ static WRITE_CODE_LOCK: Mutex<()> = Mutex::new(());
 /// see (non-hookworm code sharing the same page).
 static HOOK_REGISTRY: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-/// Claim `[address, address + len)`, failing if it overlaps a range already claimed by
-/// another hook. The check and the claim happen under the same lock, so two concurrent
-/// installs can't both pass the check and then race to claim overlapping ranges.
-fn reserve_range(address: usize, len: usize) -> Result<()> {
-    let mut ranges = HOOK_REGISTRY.lock().map_err(|_| HookError::LockPoisoned {
+fn lock_registry() -> Result<MutexGuard<'static, Vec<(usize, usize)>>> {
+    HOOK_REGISTRY.lock().map_err(|_| HookError::LockPoisoned {
         context: "hook_registry",
-    })?;
-    // Overflow-safe: `address + len` was already validated by the decode path that
-    // computed `len` (`prepare_inline_hook` calls `validate_code_ptr` over the same
-    // range while decoding the prologue) before this function is ever called.
+    })
+}
+
+/// Fail if `[address, address + len)` overlaps a claimed range. The caller must
+/// have run `validate_code_ptr` over the same range, so `address + len` can't overflow.
+fn check_unclaimed(ranges: &[(usize, usize)], address: usize, len: usize) -> Result<()> {
     let end = address + len;
     if let Some(&(conflict_address, conflict_len)) = ranges
         .iter()
@@ -561,6 +567,21 @@ fn reserve_range(address: usize, len: usize) -> Result<()> {
             conflict_len,
         });
     }
+    Ok(())
+}
+
+/// Fail if `[address, address + len)` overlaps a range already claimed by another hook,
+/// without claiming it.
+fn ensure_unclaimed(address: usize, len: usize) -> Result<()> {
+    check_unclaimed(&lock_registry()?, address, len)
+}
+
+/// Claim `[address, address + len)`, failing if it overlaps a range already claimed by
+/// another hook. The check and the claim happen under the same lock, so two concurrent
+/// installs can't both pass the check and then race to claim overlapping ranges.
+fn reserve_range(address: usize, len: usize) -> Result<()> {
+    let mut ranges = lock_registry()?;
+    check_unclaimed(&ranges, address, len)?;
     ranges.push((address, len));
     Ok(())
 }
@@ -918,9 +939,9 @@ impl<F: Copy> TypedHook<F> {
     /// reference to the now-live hook inside the [`OnceLock`]. Collapses the common
     /// two-line `install` + `slot.set(...).map_err(...)` pattern.
     ///
-    /// If `slot` already contains a hook the freshly-built hook is dropped, which
-    /// uninstalls the target patch via `InlineHook::drop`. Treat a double-install as
-    /// a programming error; no previously-installed hook inside `slot` is disturbed.
+    /// If `slot` already contains a hook, this fails without touching the target.
+    /// Treat a double-install as a programming error; the hook already inside
+    /// `slot` is not disturbed.
     ///
     /// The returned `&'static Self` supports the full lifecycle: [`Self::enable`],
     /// [`Self::disable`], and [`Self::uninstall`] all take `&self`.
@@ -937,9 +958,7 @@ impl<F: Copy> TypedHook<F> {
         target: F,
         detour: F,
     ) -> Result<&'static Self> {
-        let hook = unsafe { Self::install(name, target, detour) }?;
-        slot.set(hook).map_err(|_| HookError::SlotInitialized)?;
-        Ok(slot.get().expect("slot was just set"))
+        Self::install_into_slot(slot, || unsafe { Self::install(name, target, detour) })
     }
 
     /// Install a typed hook on a named export and place it into `slot` in a single
@@ -959,7 +978,21 @@ impl<F: Copy> TypedHook<F> {
         export: &str,
         detour: F,
     ) -> Result<&'static Self> {
-        let hook = unsafe { Self::install_at_export(module, export, detour) }?;
+        Self::install_into_slot(slot, || unsafe {
+            Self::install_at_export(module, export, detour)
+        })
+    }
+
+    /// Run `install` only if `slot` is empty, so a full slot never has its
+    /// would-be target patched and then unpatched.
+    fn install_into_slot(
+        slot: &'static OnceLock<Self>,
+        install: impl FnOnce() -> Result<Self>,
+    ) -> Result<&'static Self> {
+        if slot.get().is_some() {
+            return Err(HookError::SlotInitialized);
+        }
+        let hook = install()?;
         slot.set(hook).map_err(|_| HookError::SlotInitialized)?;
         Ok(slot.get().expect("slot was just set"))
     }

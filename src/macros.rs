@@ -95,9 +95,9 @@ macro_rules! static_detour {
                     target: extern $abi fn($($arg_ty),*) -> $ret,
                     detour: impl Fn($($arg_ty),*) -> $ret + Send + Sync + 'static,
                 ) -> $crate::hook::Result<()> {
-                    self.closure
-                        .set(::std::boxed::Box::new(detour))
-                        .map_err(|_| $crate::hook::HookError::SlotInitialized)?;
+                    if self.hook.get().is_some() {
+                        return Err($crate::hook::HookError::SlotInitialized);
+                    }
 
                     extern $abi fn shim($($arg: $arg_ty),*) -> $ret {
                         (super::$name.closure.get())
@@ -113,6 +113,11 @@ macro_rules! static_detour {
                     // right away so `initialize` leaves the hook installed-but-inactive,
                     // matching retour-rs's semantics — the caller opts in via `enable`.
                     unsafe { hook.disable() }?;
+                    // Stored only once install and disable have succeeded, so a failed
+                    // attempt leaves this static empty and `initialize` can be retried.
+                    self.closure
+                        .set(::std::boxed::Box::new(detour))
+                        .map_err(|_| $crate::hook::HookError::SlotInitialized)?;
                     self.hook
                         .set(hook)
                         .map_err(|_| $crate::hook::HookError::SlotInitialized)?;

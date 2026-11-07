@@ -80,6 +80,10 @@ const JMP_STUB: [u8; 6] = [
          // PTR to function goes here
 ];
 
+/// Length of the patch [`generate_abs_jmp`] produces, and so the minimum
+/// `overwrite_size` of any hook.
+pub const JMP_LEN: usize = JMP_STUB.len() + size_of::<usize>();
+
 fn get_original_instructions(
     target_address: *const u8,
     hook_len: usize,

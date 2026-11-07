@@ -217,15 +217,10 @@ fn test_double_install_returns_error() {
             None,
         )
     };
-    // The already-written JMP stub is a flow terminator, so the engine rejects
-    // the re-install as "prologue too short" — assert the concrete variant, which
-    // the typed error makes possible (previously only a string was available).
+    let err = result.unwrap_err();
     assert!(
-        matches!(
-            result.unwrap_err(),
-            hook::HookError::PrologueTooShort { .. }
-        ),
-        "second install should fail with PrologueTooShort"
+        matches!(err, hook::HookError::OverlappingHook { .. }),
+        "second install should fail with OverlappingHook, got {err:?}"
     );
 }
 
@@ -389,7 +384,6 @@ fn test_typed_hook_detour_can_call_original() {
 
 define_target!(test_target_install_into);
 define_target!(test_target_install_into_double_first);
-define_target!(test_target_install_into_double_second);
 
 static INSTALL_INTO_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
 static INSTALL_INTO_DOUBLE_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
@@ -433,13 +427,13 @@ fn test_typed_hook_install_into_double_install_errors() {
 
     assert_eq!(test_target_install_into_double_first(), HOOKED_RESULT);
 
-    // Use a distinct target for the second attempt so its drop-on-failure
-    // uninstall doesn't touch the first hook's prologue.
+    // Reuse the already-hooked target: the full slot must be rejected before
+    // install is attempted, or this would fail with OverlappingHook instead.
     let err = unsafe {
         hook::TypedHook::install_into(
             &INSTALL_INTO_DOUBLE_HOOK,
-            "test_target_install_into_double_second",
-            test_target_install_into_double_second as TypedTargetFn,
+            "test_target_install_into_double_first",
+            test_target_install_into_double_first as TypedTargetFn,
             install_into_detour as TypedTargetFn,
         )
     }
@@ -454,11 +448,6 @@ fn test_typed_hook_install_into_double_install_errors() {
         test_target_install_into_double_first(),
         HOOKED_RESULT,
         "first hook should remain live after second install_into failure"
-    );
-    assert_eq!(
-        test_target_install_into_double_second(),
-        ORIGINAL_RESULT,
-        "second target should be restored after dropped hook uninstalled it"
     );
 }
 

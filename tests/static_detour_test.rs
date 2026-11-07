@@ -164,3 +164,53 @@ fn double_initialize_returns_slot_initialized() {
         assert!(matches!(err, HookError::SlotInitialized));
     }
 }
+
+#[inline(never)]
+extern "C" fn retry_target(x: i32) -> i32 {
+    let a = x.wrapping_add(5);
+    let b = a.wrapping_mul(11);
+    let c = b ^ 0x3C;
+    let d = c.wrapping_add(a);
+    d.wrapping_add(b).wrapping_add(c)
+}
+
+extern "C" fn retry_blocker_detour(x: i32) -> i32 {
+    x
+}
+
+static_detour! {
+    static RETRY_HOOK: extern "C" fn(x: i32) -> i32;
+}
+
+// A failed `initialize` must leave the static empty so a later call can succeed.
+#[test]
+fn initialize_can_be_retried_after_a_failed_install() {
+    let baseline = black_box(retry_target(black_box(4)));
+
+    // Hooking the target first makes RETRY_HOOK's install fail.
+    let blocker = unsafe {
+        hookworm::hook::InlineHook::install_at(
+            "retry_target",
+            retry_target as *mut u8,
+            retry_blocker_detour as *const u8,
+            None,
+        )
+    }
+    .expect("blocker install failed");
+    let err = unsafe { RETRY_HOOK.initialize(retry_target, |x| RETRY_HOOK.call(x) + 1) }
+        .expect_err("initialize on an already-hooked target should fail");
+    assert!(
+        !matches!(err, HookError::SlotInitialized),
+        "the install error should surface, got {err:?}"
+    );
+    drop(blocker);
+
+    unsafe {
+        RETRY_HOOK
+            .initialize(retry_target, |x| RETRY_HOOK.call(x) + 1)
+            .expect("retry after the blocker is gone should succeed");
+        RETRY_HOOK.enable().expect("enable failed");
+    }
+    assert_eq!(black_box(retry_target(black_box(4))), baseline + 1);
+    unsafe { RETRY_HOOK.disable() }.expect("disable failed");
+}
