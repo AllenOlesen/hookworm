@@ -1,4 +1,4 @@
-use super::common::{page_aligned_range, page_starts};
+use super::common::page_starts;
 use crate::hook::error::{HookError, Result};
 use libc::{MAP_ANON, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
 use std::fs::File;
@@ -18,22 +18,24 @@ pub fn page_size() -> Result<usize> {
 pub type PageFlags = i32;
 
 /// Query the current protection of each page in `pages` (ascending page addresses)
-/// from `/proc/self/maps`, the only place Linux reports it, so a JIT page's actual
-/// R|W|X (or any other combination) can be restored instead of an assumed R|X.
+/// from `/proc/self/maps`, so a JIT page's actual R|W|X (or any other combination)
+/// can be restored instead of an assumed R|X.
 ///
 /// Reads line by line and stops at the mapping holding the last page, so a process
-/// with a huge map doesn't pay for the whole file on every patch.
+/// with a huge map doesn't pay for the whole file on every patch. Lines are read as
+/// bytes because the kernel prints mapped file paths verbatim, and those needn't be
+/// UTF-8.
 fn query_protection(pages: &[usize]) -> Result<Vec<PageFlags>> {
     let maps =
         File::open("/proc/self/maps").map_err(|e| HookError::os_from("open /proc/self/maps", e))?;
     let mut maps = BufReader::new(maps);
-    let mut line = String::new();
+    let mut line = Vec::new();
     let mut flags = Vec::with_capacity(pages.len());
 
     while flags.len() < pages.len() {
         line.clear();
         let read = maps
-            .read_line(&mut line)
+            .read_until(b'\n', &mut line)
             .map_err(|e| HookError::os_from("read /proc/self/maps", e))?;
         if read == 0 {
             return Err(HookError::Internal(
@@ -41,8 +43,12 @@ fn query_protection(pages: &[usize]) -> Result<Vec<PageFlags>> {
             ));
         }
 
-        let mut fields = line.splitn(3, ' ');
+        let mut fields = line.splitn(3, |&byte| byte == b' ');
         let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        // The address range is always ASCII; only the path field may not be UTF-8.
+        let Ok(range) = std::str::from_utf8(range) else {
             continue;
         };
         let Some((start, end)) = range.split_once('-') else {
@@ -55,7 +61,6 @@ fn query_protection(pages: &[usize]) -> Result<Vec<PageFlags>> {
             continue;
         };
 
-        let perms = perms.as_bytes();
         if perms.len() < 3 {
             return Err(HookError::Internal(
                 "malformed /proc/self/maps permissions field",
@@ -85,37 +90,46 @@ fn query_protection(pages: &[usize]) -> Result<Vec<PageFlags>> {
 }
 
 /// Make the page(s) covering `[address, address + len)` writable.
-/// Returns each page's start address with its original protection, queried from
-/// `/proc/self/maps`, so `restore_permissions` can give every page back exactly
-/// what it had — including JIT pages that were already R|W|X.
+/// Returns each page's start address with its original protection, so
+/// `restore_permissions` can give every page back exactly what it had.
 ///
 /// # Safety
 /// `address` must be a valid pointer into executable code memory.
 pub unsafe fn make_writable(address: *mut u8, len: usize) -> Result<Vec<(usize, PageFlags)>> {
     let page_len = page_size()?;
     let pages = page_starts(address, len, page_len)?;
-    let original_flags = query_protection(&pages)?;
-    let (page_ptr, total_len) = page_aligned_range(address, len, page_len)?;
+    let original: Vec<_> = pages
+        .iter()
+        .copied()
+        .zip(query_protection(&pages)?)
+        .collect();
 
+    // `pages` is never empty: page_starts rejects a zero-length range.
     let ret = unsafe {
         libc::mprotect(
-            page_ptr.cast(),
-            total_len,
+            pages[0] as *mut libc::c_void,
+            pages.len() * page_len,
             PROT_READ | PROT_WRITE | PROT_EXEC,
         )
     };
     if ret != 0 {
-        return Err(HookError::os("mprotect (make writable)"));
+        // mprotect works through the range one mapping at a time, so it may have
+        // changed earlier pages before failing. Capture errno before rolling back.
+        let err = HookError::os("mprotect (make writable)");
+        if let Err(e) = unsafe { restore_permissions(&original) } {
+            log::error!("make_writable: failed to roll back already-changed pages: {e:?}");
+        }
+        return Err(err);
     }
 
-    Ok(pages.into_iter().zip(original_flags).collect())
+    Ok(original)
 }
 
 /// Give each page back the protection `make_writable` recorded for it. Attempts
 /// every page even if one fails, and returns the first failure.
 ///
 /// # Safety
-/// Every page must be one `make_writable` returned.
+/// Every entry must be a `(page, flags)` pair `make_writable` returned.
 pub unsafe fn restore_permissions(pages: &[(usize, PageFlags)]) -> Result<()> {
     let page_len = page_size()?;
     let mut result = Ok(());
@@ -218,8 +232,9 @@ pub fn resolve_symbol(func_name: &str) -> Result<*mut u8> {
 /// `RTLD_NOLOAD` means `dlopen` will return a handle to the library only if
 /// it's *already* loaded; it will not load it. Returns `Err` if the library
 /// isn't loaded — consumers who need to hook a not-yet-loaded library should
-/// `dlopen` it themselves and then use [`resolve_symbol`] or pass the address
-/// to `InlineHook::install_at`.
+/// `dlopen` it themselves, then call this again or pass the address to
+/// `InlineHook::install_at`. ([`resolve_symbol`] won't find it: a default
+/// `dlopen` is `RTLD_LOCAL`, outside the global scope that searches.)
 ///
 /// `module` is typically a `soname` like `"libc.so.6"`, `"libssl.so.3"`, or
 /// an absolute path. Whatever `dlopen(3)` accepts.
@@ -251,6 +266,9 @@ pub fn resolve_export_in(module: &str, export: &str) -> Result<*mut u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libc::{MAP_FIXED, MAP_SHARED};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
 
     /// A JIT-style page (already mapped R|W|X, unlike ordinary R|X compiled code) must
     /// survive a make_writable/restore_permissions round trip with its true protection
@@ -326,6 +344,121 @@ mod tests {
 
         let restored = query_protection(&[first as usize, second as usize]).expect("query");
         assert_eq!(restored, [rwx, rx]);
+
+        unsafe { libc::munmap(first.cast(), 2 * page_len) };
+    }
+
+    /// Map two anonymous R|X pages and return the first.
+    fn map_two_rx_pages(page_len: usize) -> *mut u8 {
+        let first = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * page_len,
+                PROT_READ | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(first, libc::MAP_FAILED, "mmap of two R|X pages failed");
+        first as *mut u8
+    }
+
+    /// The common case: a patch crossing a page boundary inside one mapping.
+    #[test]
+    fn write_code_handles_two_pages_in_one_mapping() {
+        let page_len = page_size().expect("page_size");
+        let first = map_two_rx_pages(page_len);
+        let second = first.wrapping_add(page_len);
+
+        crate::hook::write_code(second.wrapping_sub(8), &[0x90; 16]).expect("write_code");
+
+        let written = unsafe { std::slice::from_raw_parts(second.wrapping_sub(8), 16) };
+        assert_eq!(written, [0x90; 16]);
+        let restored = query_protection(&[first as usize, second as usize]).expect("query");
+        assert_eq!(restored, [PROT_READ | PROT_EXEC; 2]);
+
+        unsafe { libc::munmap(first.cast(), 2 * page_len) };
+    }
+
+    #[test]
+    fn query_protection_reports_an_unmapped_page() {
+        // Above the x86-64 canonical limit, so nothing can ever be mapped there.
+        let result = query_protection(&[0x0000_8000_0000_0000]);
+        assert!(
+            matches!(result, Err(HookError::Internal(_))),
+            "expected Internal, got {result:?}"
+        );
+    }
+
+    /// If mprotect changes the first page and then fails on the second, the first
+    /// page must not be left writable.
+    #[test]
+    fn write_code_rolls_back_a_partly_applied_mprotect() {
+        let page_len = page_size().expect("page_size");
+        let first = map_two_rx_pages(page_len);
+        let second = first.wrapping_add(page_len);
+        // A shared mapping of a read-only fd can never be made writable, so mprotect
+        // fails on this page after it has already changed the first.
+        let exe = File::open(std::env::current_exe().expect("current_exe")).expect("open exe");
+        let mapped = unsafe {
+            libc::mmap(
+                second.cast(),
+                page_len,
+                PROT_READ,
+                MAP_SHARED | MAP_FIXED,
+                exe.as_raw_fd(),
+                0,
+            )
+        };
+        assert_eq!(mapped, second.cast(), "mmap over the second page failed");
+
+        let result = crate::hook::write_code(second.wrapping_sub(8), &[0x90; 16]);
+        assert!(
+            result.is_err(),
+            "write_code should fail on the read-only page"
+        );
+        let restored = query_protection(&[first as usize]).expect("query");
+        assert_eq!(restored, [PROT_READ | PROT_EXEC]);
+
+        unsafe { libc::munmap(first.cast(), 2 * page_len) };
+    }
+
+    /// The kernel prints mapped file paths as raw bytes, so a non-UTF-8 name ahead of
+    /// the target's line must not stop the scan.
+    #[test]
+    fn write_code_tolerates_non_utf8_paths_in_proc_maps() {
+        let page_len = page_size().expect("page_size");
+        let first = map_two_rx_pages(page_len);
+        let second = first.wrapping_add(page_len);
+
+        let mut name = format!("hookworm-maps-test-{}-", std::process::id()).into_bytes();
+        name.push(0xFF);
+        let path = std::env::temp_dir().join(std::ffi::OsStr::from_bytes(&name));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create non-UTF-8 file");
+        file.set_len(page_len as u64).expect("set_len");
+        // Over the first page, so its maps line comes before the target's.
+        let mapped = unsafe {
+            libc::mmap(
+                first.cast(),
+                page_len,
+                PROT_READ,
+                MAP_PRIVATE | MAP_FIXED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        std::fs::remove_file(&path).expect("remove non-UTF-8 file");
+        assert_eq!(mapped, first.cast(), "mmap over the first page failed");
+
+        crate::hook::write_code(second, &[0x90; 4]).expect("write_code");
+        let written = unsafe { std::slice::from_raw_parts(second, 4) };
+        assert_eq!(written, [0x90; 4]);
 
         unsafe { libc::munmap(first.cast(), 2 * page_len) };
     }

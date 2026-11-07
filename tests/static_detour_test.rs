@@ -200,8 +200,8 @@ fn initialize_can_be_retried_after_a_failed_install() {
     let err = unsafe { RETRY_HOOK.initialize(retry_target, |x| RETRY_HOOK.call(x) + 1) }
         .expect_err("initialize on an already-hooked target should fail");
     assert!(
-        !matches!(err, HookError::SlotInitialized),
-        "the install error should surface, got {err:?}"
+        matches!(err, HookError::OverlappingHook { .. }),
+        "expected OverlappingHook, got {err:?}"
     );
     drop(blocker);
 

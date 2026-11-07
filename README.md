@@ -301,12 +301,14 @@ fn main() -> hook::Result<()> {
 ```
 
 On Linux, name-based lookup searches the process's global symbol scope: the
-main executable, then every library loaded with global visibility (libc
-included), in load order, so `"malloc"` resolves to libc's `malloc`.
+main executable, then every library loaded `RTLD_GLOBAL` (libc included), in
+load order, so `"malloc"` typically resolves to libc's `malloc`. A library you
+`dlopen` yourself defaults to `RTLD_LOCAL` and isn't searched.
 
 On Windows, name-based lookup searches the main module only (equivalent
-to `GetProcAddress(GetModuleHandleW(NULL), ...)`) — for functions in
-loaded DLLs, resolve the address yourself as shown above.
+to `GetProcAddress(GetModuleHandleW(NULL), ...)`). For a function in a
+specific loaded library or DLL, use `install_at_export`, or resolve the
+address yourself and pass it to `install_at`.
 
 ## Platform notes
 
@@ -359,8 +361,8 @@ similar) will reject the target patch and no hook can be installed.
   RIP-relative operands, or relative jumps and calls (including a
   conditional early-return jump). They're rejected, not relocated. Classic
   `push rbp; mov rbp, rsp; sub rsp, N` prologues have none.
-- No code later in the function may jump back into its first 14 bytes (a
-  loop whose head sits there, for example). Once hooked, that jump lands in
+- No code later in the function may jump back into its first 14 bytes, past
+  the entry point (a loop whose head sits there, for example). Once hooked, that jump lands in
   the middle of the JMP stub. This isn't detected at install time.
 - If a caller can see the target's body at compile time and calls it
   directly, mark the target `#[inline(never)]`. The patch only takes effect

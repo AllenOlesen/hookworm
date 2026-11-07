@@ -89,7 +89,10 @@ macro_rules! static_detour {
                 /// [`Self::enable`] to route the target to `detour`.
                 ///
                 /// # Safety
-                /// Same as `TypedHook::install`.
+                /// Same as `TypedHook::install`. Also, nothing may call the target
+                /// until this returns, even on this thread (a logger hookworm's
+                /// install path calls, say): until then the target can route to a
+                /// shim that has no closure yet, which aborts the process.
                 pub unsafe fn initialize(
                     &self,
                     target: extern $abi fn($($arg_ty),*) -> $ret,
@@ -101,7 +104,7 @@ macro_rules! static_detour {
 
                     extern $abi fn shim($($arg: $arg_ty),*) -> $ret {
                         (super::$name.closure.get())
-                            .expect("hookworm: static_detour shim invoked before initialize")(
+                            .expect("hookworm: static_detour shim invoked before initialize completed")(
                             $($arg),*
                         )
                     }
@@ -110,11 +113,13 @@ macro_rules! static_detour {
                         $crate::hook::TypedHook::install(stringify!($name), target, shim)
                     }?;
                     // `TypedHook::install` activates the target immediately; disable it
-                    // right away so `initialize` leaves the hook installed-but-inactive,
-                    // matching retour-rs's semantics — the caller opts in via `enable`.
+                    // right away so `initialize` leaves the hook inactive, matching
+                    // retour-rs's semantics — the caller opts in via `enable`.
                     unsafe { hook.disable() }?;
                     // Stored only once install and disable have succeeded, so a failed
                     // attempt leaves this static empty and `initialize` can be retried.
+                    // Installing inactive (#7) would remove the window before this where
+                    // the target routes to a shim with no closure.
                     self.closure
                         .set(::std::boxed::Box::new(detour))
                         .map_err(|_| $crate::hook::HookError::SlotInitialized)?;

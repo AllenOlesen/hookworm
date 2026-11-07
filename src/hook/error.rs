@@ -149,7 +149,7 @@ pub enum HookError {
         context: &'static str,
     },
 
-    /// The target's patch range `[address, address + len)` overlaps a range
+    /// The range `[address, address + len)` being installed overlaps a range
     /// already claimed by another currently-installed hookworm hook. Installing
     /// anyway would let one hook's `uninstall` restore bytes that clobber the
     /// other's JMP stub. Only catches overlap between two hookworm-managed
@@ -162,7 +162,8 @@ pub enum HookError {
     OverlappingHook {
         /// The target address that was being installed.
         address: usize,
-        /// The length of its patch range.
+        /// The length of the range that was checked: the full patch range, or
+        /// the JMP stub's length when the overlap was caught before decoding.
         len: usize,
         /// The start of the already-installed hook's patch range.
         conflict_address: usize,
@@ -213,8 +214,8 @@ impl HookError {
     /// library already captured (e.g. a failed file read), rather than one
     /// read from `errno` / `GetLastError` here — more precise than
     /// [`HookError::os`] when the failing call isn't a direct OS API wrapper.
-    // Only the unix backend has a std-captured error to wrap today.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    // Only the Linux backend has a std-captured error to wrap today.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn os_from(op: &'static str, source: std::io::Error) -> Self {
         HookError::Os { op, source }
     }

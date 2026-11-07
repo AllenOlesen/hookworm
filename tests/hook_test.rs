@@ -208,7 +208,7 @@ fn test_double_install_returns_error() {
         "first hook was not called"
     );
 
-    // Second install on the same target should error — the prologue is already patched
+    // Second install on the same target must be rejected by the hook registry.
     let result = unsafe {
         hook::InlineHook::install_at(
             "test_target_double_install",
@@ -354,8 +354,7 @@ define_target!(test_target_typed_hook);
 static TYPED_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
 
 extern "C" fn typed_detour_adds_one_to_original() -> u64 {
-    // Call the original through the trampoline and add 1: the canonical
-    // "observe and modify" pattern.
+    // The canonical "observe and modify" pattern.
     let original = TYPED_HOOK.get().expect("TYPED_HOOK not set").original();
     original() + 1
 }
@@ -448,6 +447,39 @@ fn test_typed_hook_install_into_double_install_errors() {
         test_target_install_into_double_first(),
         HOOKED_RESULT,
         "first hook should remain live after second install_into failure"
+    );
+}
+
+define_target!(test_target_install_at_export_into_full_slot);
+
+static INSTALL_AT_EXPORT_INTO_HOOK: OnceLock<hook::TypedHook<TypedTargetFn>> = OnceLock::new();
+
+#[test]
+fn test_typed_hook_install_at_export_into_full_slot_errors_before_lookup() {
+    unsafe {
+        hook::TypedHook::install_into(
+            &INSTALL_AT_EXPORT_INTO_HOOK,
+            "test_target_install_at_export_into_full_slot",
+            test_target_install_at_export_into_full_slot as TypedTargetFn,
+            install_into_detour as TypedTargetFn,
+        )
+    }
+    .expect("first install_into should succeed");
+
+    // The module isn't loaded, so a lookup would fail with ModuleNotLoaded; the
+    // full slot must be rejected first.
+    let err = unsafe {
+        hook::TypedHook::install_at_export_into(
+            &INSTALL_AT_EXPORT_INTO_HOOK,
+            "hookworm_definitely_not_loaded_xyzzy",
+            "nope",
+            install_into_detour as TypedTargetFn,
+        )
+    }
+    .expect_err("install_at_export_into on a full slot should fail");
+    assert!(
+        matches!(err, hook::HookError::SlotInitialized),
+        "expected SlotInitialized, got {err:?}"
     );
 }
 
@@ -712,7 +744,6 @@ fn test_inline_hook_install_by_name() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn test_resolve_symbol_missing_symbol_errors() {
     let result = hook::resolve_symbol("this_symbol_does_not_exist_xyzzy");
@@ -737,12 +768,12 @@ fn test_resolve_symbol_interior_nul_returns_invalid_name() {
 // Cross-module export resolution (install_at_export machinery)
 // ---------------------------------------------------------------------------
 //
-// install_at_export routes through resolve_export_in (new cross-module lookup)
+// install_at_export routes through resolve_export_in (cross-module lookup)
 // then install_at (already well-covered). We test resolve_export_in directly
 // rather than installing on a specific system-library export — function sizes
 // vary across OS library versions and the ≥14-byte prologue requirement rejects
 // some leaf functions (e.g. glibc 2.38's `abs` is 12 bytes). The install path is
-// already proven by the existing install_at tests; what's new here is the
+// already proven by the existing install_at tests; what these add is the
 // cross-module resolution, which we exercise explicitly on each OS.
 
 #[cfg(target_os = "linux")]
@@ -811,17 +842,6 @@ fn test_resolve_export_in_missing_symbol_errors() {
     assert!(
         matches!(result, Err(hook::HookError::ExportNotFound { .. })),
         "expected ExportNotFound, got {result:?}"
-    );
-}
-
-// The test binary exports nothing on Windows, so only the miss is checkable here.
-#[cfg(windows)]
-#[test]
-fn test_resolve_symbol_missing_symbol_errors() {
-    let result = hook::resolve_symbol("this_symbol_does_not_exist_xyzzy");
-    assert!(
-        matches!(result, Err(hook::HookError::SymbolNotFound(_))),
-        "expected SymbolNotFound, got {result:?}"
     );
 }
 

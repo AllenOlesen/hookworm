@@ -8,6 +8,7 @@ rustflags = ["-C", "link-args=-rdynamic"]
 
 # Some unit tests poison process-wide locks on purpose (the
 # `*_refuses_a_poisoned_lock` tests), and a test running alongside them would
-# see the poison. `--test-threads=N` on the command line still overrides this.
+# see the poison. `force` overrides a RUST_TEST_THREADS already set in the
+# shell; `--test-threads=N` on the command line still overrides this.
 [env]
-RUST_TEST_THREADS = "1"
+RUST_TEST_THREADS = { value = "1", force = true }

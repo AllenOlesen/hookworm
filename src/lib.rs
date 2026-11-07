@@ -89,8 +89,9 @@
 //!   jump) in the first ~14 bytes are rejected, not relocated. Classic
 //!   `push rbp; mov rbp, rsp; sub rsp, N` prologues have none.
 //! - **No jumps back into the prologue.** If code later in the target branches
-//!   to an address inside the overwritten bytes (a loop whose head sits in the
-//!   first ~14 bytes, say), it lands mid-JMP once hooked. This isn't detected.
+//!   back past the entry point into the overwritten bytes (a loop whose head
+//!   sits in the first ~14 bytes, say), it lands mid-JMP once hooked. This isn't
+//!   detected.
 //!
 //! See [`hook::InlineHook`]'s rustdoc for the complete constraints
 //! list and the threading safety contract.

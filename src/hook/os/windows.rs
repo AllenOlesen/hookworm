@@ -67,7 +67,7 @@ pub unsafe fn make_writable(address: *mut u8, len: usize) -> Result<Vec<(usize, 
 /// every page even if one fails, and returns the first failure.
 ///
 /// # Safety
-/// Every page must be one `make_writable` returned.
+/// Every entry must be a `(page, flags)` pair `make_writable` returned.
 pub unsafe fn restore_permissions(pages: &[(usize, PageFlags)]) -> Result<()> {
     let page_len = page_size()?;
     let mut result = Ok(());
