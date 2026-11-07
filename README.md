@@ -289,8 +289,7 @@ extern "C" fn detour() -> u64 {
 }
 
 fn main() -> hook::Result<()> {
-    // Uses dlsym under the hood. Requires -rdynamic when hooking symbols
-    // defined in the main binary (already set in .cargo/config.toml).
+    // Uses dlsym under the hood, so `exported_fn` must be exported: see below.
     let _hook = unsafe {
         hook::InlineHook::install("exported_fn", detour as *const u8)
     }?;
@@ -298,6 +297,16 @@ fn main() -> hook::Result<()> {
     assert_eq!(exported_fn(), 99);
     Ok(())
 }
+```
+
+`dlsym` only sees symbols in the executable's dynamic symbol table, so the
+binary must be linked with `-rdynamic`. This repo's `.cargo/config.toml` sets
+that for its own tests, but Cargo config doesn't carry over to crates that
+depend on hookworm, so a binary using this pattern needs it in its own config:
+
+```toml
+[target.'cfg(target_os = "linux")']
+rustflags = ["-C", "link-args=-rdynamic"]
 ```
 
 On Linux, name-based lookup searches the process's global symbol scope: the
@@ -406,8 +415,8 @@ per-step PASS/FAIL report, exiting non-zero on any failure.
   ```
 
   Covers install / disable / enable / uninstall and the typed
-  observe-and-forward pattern on every OS; symbol-name and export resolution
-  are additionally checked on Linux.
+  observe-and-forward pattern on every OS; export resolution is additionally
+  checked on Linux.
 
 - **C consumer** (`capi/`) — proves the FFI boundary by linking a C driver
   against a minimal cdylib shim over the library. Needs a C compiler:
