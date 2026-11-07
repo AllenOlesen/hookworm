@@ -84,9 +84,13 @@
 //!   spawning them.
 //! - **Target prologue ≥ ~14 bytes** of non-terminating instructions. Leaf
 //!   functions shorter than the JMP stub are detected and rejected.
-//! - **No RIP-relative instructions** in the displaced prologue. Typical
-//!   compiler-emitted prologues don't use them; tail-call functions do and
-//!   will be rejected.
+//! - **No relative instructions** in the displaced prologue. RIP-relative
+//!   operands and relative jumps or calls (including a conditional early-return
+//!   jump) in the first ~14 bytes are rejected, not relocated. Classic
+//!   `push rbp; mov rbp, rsp; sub rsp, N` prologues have none.
+//! - **No jumps back into the prologue.** If code later in the target branches
+//!   to an address inside the overwritten bytes (a loop whose head sits in the
+//!   first ~14 bytes, say), it lands mid-JMP once hooked. This isn't detected.
 //!
 //! See [`hook::InlineHook`]'s rustdoc for the complete constraints
 //! list and the threading safety contract.

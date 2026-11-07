@@ -20,8 +20,8 @@ pub type Result<T> = core::result::Result<T, HookError>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HookError {
-    /// A symbol name could not be resolved in the searched scope (main module
-    /// for [`resolve_symbol`](crate::hook::resolve_symbol)).
+    /// A symbol name could not be resolved in the scope
+    /// [`resolve_symbol`](crate::hook::resolve_symbol) searches.
     #[error("symbol '{0}' not found")]
     SymbolNotFound(String),
 
@@ -79,9 +79,13 @@ pub enum HookError {
         needed: usize,
     },
 
-    /// A displaced prologue instruction uses RIP-relative addressing and cannot
-    /// be relocated into the trampoline. Typical of tail-call thunks.
-    #[error("instruction '{0}' uses RIP-relative addressing and cannot be relocated")]
+    /// A displaced prologue instruction has a relative operand (a relative jump or
+    /// call, including conditional jumps, or a RIP-relative memory operand), and
+    /// such instructions aren't relocated into the trampoline.
+    #[error(
+        "instruction '{0}' has a relative operand (jump, call, or RIP-relative address) \
+         and cannot be relocated"
+    )]
     NotRelocatable(String),
 
     /// An instruction could not be decoded while reading the target's prologue —

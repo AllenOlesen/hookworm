@@ -15,8 +15,8 @@ const MAX_X86_64_INSTR_LEN: usize = 15;
 ///
 /// Excludes conditional jumps (execution can still fall through) and INT3 / NOP
 /// (often appear mid-function as debugger breaks or alignment padding, not
-/// termination). Tail-call JMPs are caught both here and by the RIP-relative check
-/// in generate_trampoline — either rejection is fine.
+/// termination). Tail-call JMPs are caught both here and by the relative-operand
+/// check in generate_trampoline — either rejection is fine.
 fn is_flow_terminator(mnemonic: Mnemonic) -> bool {
     matches!(
         mnemonic,

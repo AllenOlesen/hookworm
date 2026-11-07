@@ -111,13 +111,15 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 ///
 /// # Symbol resolution scope
 ///
-/// [`InlineHook::install`] and [`resolve_symbol`] look up names in the main module
-/// only:
-/// - Linux: `dlsym(RTLD_DEFAULT, name)`
-/// - Windows: `GetProcAddress(GetModuleHandleW(NULL), name)`
+/// [`InlineHook::install`] and [`resolve_symbol`] search a different scope on each
+/// platform:
+/// - Linux: the global symbol scope — the main executable, then every library
+///   loaded with global visibility (its dependencies, such as libc, included), in
+///   load order. `resolve_symbol("malloc")` finds libc's `malloc`.
+/// - Windows: the main module only, `GetProcAddress(GetModuleHandleW(NULL), name)`.
 ///
-/// To hook a symbol in a specific shared library / DLL, resolve the address yourself
-/// (`dlopen` + `dlsym`, or `LoadLibrary` + `GetProcAddress`) and pass it to
+/// To hook a symbol in a specific shared library / DLL, use
+/// [`InlineHook::install_at_export`], or resolve the address yourself and pass it to
 /// [`InlineHook::install_at`].
 ///
 /// # Unsupported use cases
@@ -145,6 +147,14 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// crate, plus, under LTO, callers in a dependent crate that hooks a function from
 /// this one. A target reached only through dynamic linking (a loaded DLL or shared
 /// object) isn't affected — there's no body for the compiler to see.
+///
+/// ## Jumps back into the prologue
+///
+/// Install checks only the instructions it displaces, not the rest of the target. If
+/// later code branches back to an address inside `[target + 1, target +
+/// overwrite_size)` — a loop whose head sits in the first ~14 bytes, for example —
+/// that branch lands in the middle of the JMP stub once the hook is installed, and
+/// runs garbage. `install` still succeeds.
 ///
 /// ## Threading
 ///
@@ -199,7 +209,7 @@ pub struct InlineHook {
 
 impl InlineHook {
     /// Install a hook by symbol name. Resolves the target via
-    /// [`resolve_symbol`] (main-module lookup on both Linux and Windows) then
+    /// [`resolve_symbol`] (see ["Symbol resolution scope"](InlineHook#symbol-resolution-scope)) then
     /// delegates to [`Self::install_at`].
     ///
     /// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
@@ -211,7 +221,7 @@ impl InlineHook {
     ///
     /// # Errors
     /// Returns `Err` if symbol lookup fails, the target's prologue can't be safely
-    /// hooked (too short, RIP-relative instructions, unmapped pages), executable
+    /// hooked (too short, or it contains relative instructions), executable
     /// memory for the trampoline can't be allocated, or writing the hook stub fails.
     pub unsafe fn install(name: &str, detour: *const u8) -> Result<Self> {
         let target = resolve_symbol(name)?;
@@ -246,8 +256,8 @@ impl InlineHook {
     /// when the hooked function is called.
     ///
     /// # Errors
-    /// Returns `Err` if the target's prologue can't be safely hooked (too short,
-    /// RIP-relative instructions, unmapped pages), executable memory for the trampoline
+    /// Returns `Err` if the target's prologue can't be safely hooked (too short, or
+    /// it contains relative instructions), executable memory for the trampoline
     /// can't be allocated, or writing the hook stub fails.
     pub unsafe fn install_at(
         name: &str,
@@ -627,13 +637,13 @@ fn write_code(dest: *mut u8, src: &[u8]) -> Result<()> {
 
 /// Resolve a symbol name to its address in the current process.
 ///
-/// Searches the main module only (`dlsym(RTLD_DEFAULT, ...)` on unix,
-/// `GetProcAddress(GetModuleHandleW(NULL), ...)` on Windows). For symbols in
-/// specific shared libraries / DLLs, resolve the address yourself and pass it
-/// to [`InlineHook::install_at`].
+/// On Linux, searches the global symbol scope (the main executable and every
+/// globally loaded library, in load order); on Windows, the main module only. See
+/// ["Symbol resolution scope"](InlineHook#symbol-resolution-scope). For symbols in
+/// a specific shared library / DLL, use [`resolve_export_in`].
 ///
 /// # Errors
-/// Returns `Err` if the symbol is not found in the main module or if `func_name`
+/// Returns `Err` if the symbol is not found in the searched scope or if `func_name`
 /// contains an interior null byte (can't be converted to a C string).
 pub fn resolve_symbol(func_name: &str) -> Result<*mut u8> {
     let func_addr = os::resolve_symbol(func_name)?;

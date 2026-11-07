@@ -300,6 +300,10 @@ fn main() -> hook::Result<()> {
 }
 ```
 
+On Linux, name-based lookup searches the process's global symbol scope: the
+main executable, then every library loaded with global visibility (libc
+included), in load order. `install("malloc", ...)` hooks libc's `malloc`.
+
 On Windows, name-based lookup searches the main module only (equivalent
 to `GetProcAddress(GetModuleHandleW(NULL), ...)`) — for functions in
 loaded DLLs, resolve the address yourself as shown above.
@@ -332,7 +336,7 @@ The narrow invariant is documented in the type's rustdoc.
 
 Distinct hooks may still be installed/enabled/disabled/uninstalled
 concurrently from different threads, even when their targets share a code
-page: the underlying page-protection toggle (`mprotect` on Unix,
+page: the underlying page-protection toggle (`mprotect` on Linux,
 `VirtualProtect` on Windows) is serialized process-wide, so one hook's
 write can't land on a page another hook just made read-only.
 
@@ -351,9 +355,13 @@ similar) will reject the target patch and no hook can be installed.
 - Entry point must have at least ~14 bytes of non-terminating instructions.
   Very small leaf functions (e.g. `mov eax, X; ret` in 5 bytes) will be
   rejected at install time with a clear error.
-- Prologue must not contain RIP-relative instructions in the first
-  14 bytes. Typical compiler-emitted prologues (`push rbp; mov rbp, rsp;
-  sub rsp, N`) don't.
+- Prologue must not contain relative instructions in the first 14 bytes:
+  RIP-relative operands, or relative jumps and calls (including a
+  conditional early-return jump). They're rejected, not relocated. Classic
+  `push rbp; mov rbp, rsp; sub rsp, N` prologues have none.
+- No code later in the function may jump back into its first 14 bytes (a
+  loop whose head sits there, for example). Once hooked, that jump lands in
+  the middle of the JMP stub. This isn't detected at install time.
 - If a caller can see the target's body at compile time and calls it
   directly, mark the target `#[inline(never)]`. The patch only takes effect
   at the target's own address — a call site the compiler inlined the
@@ -403,7 +411,7 @@ per-step PASS/FAIL report, exiting non-zero on any failure.
   against a minimal cdylib shim over the library. Needs a C compiler:
 
   ```bash
-  ./capi/run.sh      # Linux/macOS (set CC to override the compiler)
+  ./capi/run.sh      # Linux (set CC to override the compiler)
   ./capi/run.ps1     # Windows (MSVC `cl`; see the script header)
   ```
 
