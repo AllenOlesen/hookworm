@@ -569,6 +569,26 @@ fn test_typed_hook_lifecycle_through_static_reference() {
     );
 }
 
+// After uninstall the trampoline is freed, so there is no valid F to hand back.
+define_target!(test_target_original_after_uninstall);
+
+#[test]
+#[should_panic(expected = "TypedHook::original() called after uninstall")]
+fn test_typed_hook_original_panics_after_uninstall() {
+    let hook = unsafe {
+        hook::TypedHook::<TypedTargetFn>::install_at_raw(
+            "test_target_original_after_uninstall",
+            test_target_original_after_uninstall as *mut u8,
+            install_into_detour as TypedTargetFn,
+            None,
+        )
+    }
+    .expect("install_at_raw failed");
+    unsafe { hook.uninstall() }.expect("uninstall failed");
+
+    let _ = hook.original();
+}
+
 // `enable` / `disable` / `uninstall` / `is_installed` / `is_active` must refuse
 // a poisoned lock rather than silently proceeding on bookkeeping state a prior
 // panic may have left inconsistent. `as_inner()` and `function_name()` are

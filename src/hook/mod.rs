@@ -4,9 +4,10 @@ mod os;
 pub use error::{CodeRangeError, HookError, Result};
 use std::fmt;
 use std::marker::PhantomData;
+use std::ops::Deref;
 use std::ptr::copy_nonoverlapping;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 /// RAII guard that makes a code region writable and restores its original permissions on drop.
 /// If `restore()` is called explicitly, its result is returned to the caller; otherwise the
@@ -981,7 +982,10 @@ impl<F: Copy> TypedHook<F> {
     /// target's original displaced instructions and resumes the function past
     /// the hook — i.e. invokes the pre-hook behavior from inside your detour.
     ///
-    /// Valid as long as the hook is installed; dangling after `uninstall()`.
+    /// # Panics
+    /// If the hook has been uninstalled: the trampoline is freed by then, so
+    /// there is no function to return. Check [`Self::is_installed`] first when
+    /// the hook's state isn't known.
     pub fn original(&self) -> F {
         // Compile-time assert that F is pointer-sized (function pointers are on
         // every target this library supports). If someone parameterizes
@@ -990,6 +994,12 @@ impl<F: Copy> TypedHook<F> {
         Self::assert_f_is_pointer_sized();
 
         let tramp = self.trampoline.load(Ordering::Acquire);
+        // A successful `uninstall` nulls the cache, and a null fn pointer is UB
+        // to even construct, so this must be checked before the transmute.
+        assert!(
+            !tramp.is_null(),
+            "hookworm: TypedHook::original() called after uninstall"
+        );
         // Safety: `F` is pointer-sized (checked above) and the caller supplied
         // a matching function pointer type at install time. transmute_copy
         // only copies min(size_of::<F>, size_of::<*const u8>) bytes, which the
@@ -1087,7 +1097,7 @@ impl<F: Copy> TypedHook<F> {
 
     /// Escape hatch: access the underlying untyped [`InlineHook`].
     ///
-    /// Returns a `MutexGuard` rather than a plain reference, since the
+    /// Returns a lock guard rather than a plain reference, since the
     /// lifecycle methods above need `&self` to be reachable through a shared
     /// static. Don't call [`Self::enable`], [`Self::disable`], or
     /// [`Self::uninstall`] while the guard is alive — `std::sync::Mutex` is
@@ -1107,7 +1117,18 @@ impl<F: Copy> TypedHook<F> {
     /// [`HookError::LockPoisoned`] for the rest of the hook's life; only
     /// dropping it (which restores the target directly, bypassing the lock)
     /// recovers.
-    pub fn as_inner(&self) -> MutexGuard<'_, InlineHook> {
+    ///
+    /// Access is read-only. [`InlineHook`]'s `&mut self` lifecycle methods are
+    /// safe to call, so mutable access here would let safe code skip the
+    /// `unsafe` contract on this type's own lifecycle methods:
+    ///
+    /// ```compile_fail,E0596
+    /// # use hookworm::hook::TypedHook;
+    /// fn sneak_uninstall(hook: &TypedHook<extern "C" fn()>) {
+    ///     let _ = hook.as_inner().uninstall();
+    /// }
+    /// ```
+    pub fn as_inner(&self) -> impl Deref<Target = InlineHook> + '_ {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
