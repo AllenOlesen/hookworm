@@ -302,7 +302,7 @@ fn main() -> hook::Result<()> {
 
 On Linux, name-based lookup searches the process's global symbol scope: the
 main executable, then every library loaded with global visibility (libc
-included), in load order. `install("malloc", ...)` hooks libc's `malloc`.
+included), in load order, so `"malloc"` resolves to libc's `malloc`.
 
 On Windows, name-based lookup searches the main module only (equivalent
 to `GetProcAddress(GetModuleHandleW(NULL), ...)`) — for functions in
