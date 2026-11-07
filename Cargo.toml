@@ -39,7 +39,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-zydis = {version = "4.1.1", features =["encoder"]}
+zydis = "4.1.1"
 
 [lib]
 name = "hookworm"
