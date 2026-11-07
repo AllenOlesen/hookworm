@@ -372,7 +372,7 @@ On x86_64, requires cmake and a C compiler on `PATH` (see [Install](#install)).
 # Linux (native)
 cargo build
 cargo clippy
-cargo test -- --test-threads=1       # tests mutate shared code memory
+cargo test
 
 # Windows (cross-compile from Linux)
 cargo build --target x86_64-pc-windows-gnu
@@ -381,8 +381,8 @@ cargo build --target x86_64-pc-windows-gnu
 cargo build --target x86_64-pc-windows-msvc
 ```
 
-Tests require `--test-threads=1` because they modify code memory that's
-shared across the test binary.
+Tests run one at a time (`RUST_TEST_THREADS=1` in `.cargo/config.toml`)
+because some unit tests deliberately poison process-wide locks.
 
 ### Test harnesses
 

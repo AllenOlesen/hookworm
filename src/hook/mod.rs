@@ -1272,7 +1272,7 @@ mod write_code_concurrency_tests {
     // WRITE_CODE_LOCK is a process-wide static, so leaving it poisoned would strand
     // every other test in this binary that calls write_code (the test above
     // included) — hence the explicit clear_poison() at the end. This is also why
-    // the test relies on --test-threads=1 (see the CI workflow's rationale): a
+    // tests run one at a time (RUST_TEST_THREADS in .cargo/config.toml): a
     // concurrently-running test could observe the lock poisoned during the brief
     // window before it's cleared.
     #[test]
@@ -1311,8 +1311,7 @@ mod hook_registry_tests {
 
     // HOOK_REGISTRY is a process-wide static shared by every test in this binary, so
     // each test below releases everything it reserves (mirroring WRITE_CODE_LOCK's
-    // discipline) and the module relies on --test-threads=1 (see the CI workflow) to
-    // keep concurrently-running tests from observing each other's reservations.
+    // discipline) and reserves addresses no other test uses.
 
     #[test]
     fn reserve_range_rejects_overlap_but_not_adjacency() {

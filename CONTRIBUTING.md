@@ -11,7 +11,7 @@ what you're submitting. Whatever tools you used, the contribution is yours:
   page-protection or instruction-relocation code can corrupt a running process
   instead of failing cleanly.
 - **Verify it yourself.** Build it and run the tests
-  (`cargo test -- --test-threads=1`) before opening a PR. Don't submit code you
+  (`cargo test`) before opening a PR. Don't submit code you
   haven't run, or tests you haven't watched fail and then pass.
 - **Commit under your own name.** Commits must be authored by you, with your
   own name and email. Don't add `Co-Authored-By` trailers, session links,

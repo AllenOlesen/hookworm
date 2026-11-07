@@ -5,3 +5,9 @@
 # function addresses via InlineHook::install_at and don't need this.
 [target.'cfg(target_os = "linux")']
 rustflags = ["-C", "link-args=-rdynamic"]
+
+# Some unit tests poison process-wide locks on purpose (the
+# `*_refuses_a_poisoned_lock` tests), and a test running alongside them would
+# see the poison. `--test-threads=N` on the command line still overrides this.
+[env]
+RUST_TEST_THREADS = "1"
