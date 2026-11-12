@@ -23,13 +23,6 @@ pub enum XReg {
     Xzr = 31,
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[rustfmt::skip]
-pub enum Shift {
-    Lsl0 = 0, Lsl16, Lsl32, Lsl48 = 3
-}
-
 // S tandard across instructions we *currently* use
 const REG_RD_OFFSET: u32 = 0;
 
@@ -45,6 +38,14 @@ const fn br(register: XReg) -> u32 {
 //                    sf opc class hw imm16            Rd
 const MOVZ_X: u32 = 0b_1_10_100101_00_0000000000000000_00000;
 const MOVK_X: u32 = 0b_1_11_100101_00_0000000000000000_00000;
+
+// Values for the hw shift bits
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[rustfmt::skip]
+pub enum Shift {
+    Lsl0 = 0, Lsl16, Lsl32, Lsl48 = 3
+}
 
 const MOV_HW_OFFSET: u32 = 21;
 const MOV_IMM16_OFFSET: u32 = 5;
