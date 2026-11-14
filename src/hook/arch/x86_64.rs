@@ -180,6 +180,13 @@ fn generate_trampoline(
     Ok((trampoline_ptr, offset, trampoline_size))
 }
 
+/// Make freshly written code visible to instruction fetch. A no-op: x86 keeps
+/// instruction fetch coherent with stores.
+///
+/// # Safety
+/// `[start, start + len)` must be mapped.
+pub unsafe fn flush_icache(_start: *const u8, _len: usize) {}
+
 pub fn generate_abs_jmp(destination_address: *const u8) -> Vec<u8> {
     let mut generated_asm = Vec::from(JMP_STUB);
     generated_asm.extend_from_slice(&(destination_address as usize).to_le_bytes());

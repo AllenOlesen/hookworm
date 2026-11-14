@@ -636,6 +636,7 @@ fn write_code(dest: *mut u8, src: &[u8]) -> Result<()> {
     let guard = unsafe { PermissionGuard::make_writable(dest, src.len()) }?;
     unsafe {
         copy_nonoverlapping(src.as_ptr(), dest, src.len());
+        arch::flush_icache(dest, src.len());
     }
     if let Err(e) = guard.restore() {
         log::error!("write_code: post-write permission restore failed at {dest:p}: {e:?}");

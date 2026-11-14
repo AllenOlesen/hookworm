@@ -1,6 +1,7 @@
 #![allow(clippy::unusual_byte_groupings)]
 use crate::hook::error::{CodeRangeError, HookError, Result};
 use crate::hook::validate_code_ptr;
+use std::arch::asm;
 use std::slice;
 
 const INSTR_LEN: usize = 4;
@@ -180,6 +181,43 @@ pub fn generate_abs_jmp(destination_address: *const u8) -> Vec<u8> {
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect()
+}
+
+/// Make freshly written code at `[start, start + len)` visible to instruction
+/// fetch. AArch64 doesn't keep the instruction cache coherent with data writes,
+/// so without this the CPU can keep executing the old bytes.
+///
+/// # Safety
+/// `[start, start + len)` must be mapped: cache maintenance on an unmapped
+/// address faults.
+pub unsafe fn flush_icache(start: *const u8, len: usize) {
+    let start = start as usize;
+    let end = start + len;
+
+    // Same sequence as compiler-rt's __clear_cache. CTR_EL0 is readable from
+    // user space on Linux and gives the cache line sizes (as log2 of 4-byte
+    // words) and whether each step is needed on this CPU.
+    let ctr: u64;
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+
+    // IDC (bit 28) set: the data cache doesn't need cleaning for coherence.
+    if ctr & (1 << 28) == 0 {
+        let line = 4usize << ((ctr >> 16) & 0xF);
+        for addr in (start & !(line - 1)..end).step_by(line) {
+            unsafe { asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags)) };
+        }
+    }
+    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+
+    // DIC (bit 29) set: the instruction cache doesn't need invalidating.
+    if ctr & (1 << 29) == 0 {
+        let line = 4usize << (ctr & 0xF);
+        for addr in (start & !(line - 1)..end).step_by(line) {
+            unsafe { asm!("ic ivau, {}", in(reg) addr, options(nostack, preserves_flags)) };
+        }
+        unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+    }
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
 }
 
 fn read_word(bytes: &[u8; INSTR_LEN]) -> u32 {
