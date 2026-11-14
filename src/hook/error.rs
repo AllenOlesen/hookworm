@@ -82,10 +82,7 @@ pub enum HookError {
     /// A displaced prologue instruction has a relative operand (a relative jump or
     /// call, including conditional jumps, or a RIP-relative memory operand), and
     /// such instructions aren't relocated into the trampoline.
-    #[error(
-        "instruction '{0}' has a relative operand (jump, call, or RIP-relative address) \
-         and cannot be relocated"
-    )]
+    #[error("instruction '{0}' has a location relative operand and cannot be relocated")]
     NotRelocatable(String),
 
     /// An instruction could not be decoded while reading the target's prologue —
