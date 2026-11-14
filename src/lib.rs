@@ -1,4 +1,4 @@
-//! Runtime inline function hooking for x86_64 Linux and Windows.
+//! Runtime inline function hooking for x86_64 Linux and Windows, and aarch64 Linux.
 //!
 //! `hookworm` patches a function's prologue with an absolute jump (14 bytes on
 //! x86_64, 16 on aarch64) that redirects execution to a detour of your choosing.
@@ -72,6 +72,8 @@
 //! | ------------ | ------- | ----------- |
 //! | x86_64       | Linux   | Supported   |
 //! | x86_64       | Windows | Supported   |
+//! | aarch64      | Linux   | Supported, except pointer authentication (see below) |
+//! | aarch64      | Windows | Untested    |
 //! | Other        | Other   | Unsupported |
 //!
 //! ## Constraints
@@ -88,7 +90,12 @@
 //! - **No relative instructions** in the displaced prologue. RIP-relative
 //!   operands and relative jumps or calls (including a conditional early-return
 //!   jump) in the overwritten bytes are rejected, not relocated. Classic
-//!   `push rbp; mov rbp, rsp; sub rsp, N` prologues have none.
+//!   `push rbp; mov rbp, rsp; sub rsp, N` prologues have none. On aarch64 the
+//!   same goes for `adr`/`adrp`, literal loads and every PC-relative branch, and
+//!   for instructions that write X16, which the trampoline uses to jump back.
+//! - **No pointer authentication on aarch64 yet.** Hooking a function that
+//!   starts with `paciasp`/`pacibsp` crashes when the detour returns, on CPUs
+//!   that implement it (ARMv8.3+, e.g. recent Android phones).
 //! - **No jumps back into the prologue.** If code later in the target branches
 //!   back past the entry point into the overwritten bytes (a loop whose head
 //!   sits in the overwritten bytes, say), it lands mid-jump once hooked. This isn't

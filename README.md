@@ -1,6 +1,7 @@
 # hookworm
 
-Runtime inline function hooking for x86_64 Linux and Windows.
+Runtime inline function hooking for x86_64 Linux and Windows, and aarch64
+Linux.
 
 Patch any function's prologue to redirect execution to a detour of your
 choosing, optionally calling the original from inside the detour. Written
@@ -9,7 +10,8 @@ platform-specific pieces confined to small modules.
 
 ## Features
 
-- **x86_64 Linux and Windows** — single codebase, cfg-gated OS layer.
+- **x86_64 Linux and Windows, aarch64 Linux** — single codebase, cfg-gated
+  OS and architecture layers.
 - **Safe lifecycle** — install / enable / disable / uninstall, with
   automatic cleanup on `Drop`.
 - **Trampoline is W^X** — allocated R|W, filled, then flipped to R|X before
@@ -323,10 +325,11 @@ address yourself and pass it to `install_at`.
 
 ### Calling conventions
 
-| Platform | Target ABI       | Detour declaration                            |
-| -------- | ---------------- | --------------------------------------------- |
-| Linux    | System V x86_64  | `extern "C"`                                  |
-| Windows  | Microsoft x64    | `extern "system"` (preferred) or `extern "C"` |
+| Platform | Target ABI        | Detour declaration                            |
+| -------- | ----------------- | --------------------------------------------- |
+| Linux    | System V x86_64   | `extern "C"`                                  |
+| Linux    | AAPCS64 (aarch64) | `extern "C"`                                  |
+| Windows  | Microsoft x64     | `extern "system"` (preferred) or `extern "C"` |
 
 Mismatched calling conventions cause silent stack corruption, not a
 clean crash.
@@ -377,7 +380,14 @@ similar) will reject the target patch and no hook can be installed.
 - Prologue must not contain relative instructions in the overwritten bytes:
   RIP-relative operands, or relative jumps and calls (including a
   conditional early-return jump). They're rejected, not relocated. Classic
-  `push rbp; mov rbp, rsp; sub rsp, N` prologues have none.
+  `push rbp; mov rbp, rsp; sub rsp, N` prologues have none. On aarch64 that
+  covers `adr`/`adrp`, literal loads (`ldr x0, label`) and every PC-relative
+  branch, and the overwritten instructions also may not write X16, which the
+  trampoline uses to jump back.
+- aarch64: functions that start with `paciasp`/`pacibsp` (built with pointer
+  authentication, e.g. `-mbranch-protection=standard`, common on Android) aren't
+  supported yet. The hook installs, but on CPUs with pointer authentication
+  (ARMv8.3+) it crashes when the detour returns.
 - No code later in the function may jump back into the overwritten bytes, past
   the entry point (a loop whose head sits there, for example). Once hooked, that jump lands in
   the middle of the jump stub. This isn't detected at install time.

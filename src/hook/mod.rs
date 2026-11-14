@@ -149,6 +149,13 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// this one. A target reached only through dynamic linking (a loaded DLL or shared
 /// object) isn't affected — there's no body for the compiler to see.
 ///
+/// ## Pointer authentication (aarch64)
+///
+/// A target that starts with `paciasp`/`pacibsp` keeps that instruction in place, so
+/// the detour is entered with a signed return address in LR. Its `ret` then jumps
+/// to an invalid address and crashes, on CPUs that implement pointer authentication
+/// (ARMv8.3+). On CPUs without it those instructions are NOPs and hooks work.
+///
 /// ## Jumps back into the prologue
 ///
 /// Install checks only the instructions it displaces, not the rest of the target. If
