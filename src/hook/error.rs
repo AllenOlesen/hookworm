@@ -85,6 +85,12 @@ pub enum HookError {
     #[error("instruction '{0}' has a location relative operand and cannot be relocated")]
     NotRelocatable(String),
 
+    /// A displaced prologue instruction writes the scratch register that the
+    /// trampoline's jump back to the target overwrites (X16 on AArch64), so the
+    /// value would be lost before the rest of the function reads it.
+    #[error("instruction '{0}' writes the scratch register the trampoline's jump back uses")]
+    ScratchRegisterInUse(String),
+
     /// An instruction could not be decoded while reading the target's prologue —
     /// the bytes at `address` are not valid x86-64, or the target isn't a real
     /// function entry point.

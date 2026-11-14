@@ -127,12 +127,35 @@ const fn is_flow_terminator(word: u32) -> bool {
     word & 0xFE20_0000 == 0xD600_0000
 }
 
+/// Whether `word` may write X16, which the trampoline's jump back overwrites in
+/// the middle of the function. X16 is free on entry, so it only holds a live value
+/// there if a relocated instruction wrote it. Errs toward yes: these fields also
+/// match some instructions that read X16 (e.g. stores), which only make sense
+/// after a write that this would already have caught.
+fn writes_x16(word: u32) -> bool {
+    const X16: u32 = XReg::X16 as u32;
+    let field = |lsb: u32| (word >> lsb) & 0x1F;
+    // Rd / Rt: the destination for almost every instruction that writes one.
+    if field(0) == X16 {
+        return true;
+    }
+    // Load/store pair: the second register, Rt2.
+    if word & 0x3A00_0000 == 0x2800_0000 && field(10) == X16 {
+        return true;
+    }
+    // Load/store exclusive and compare-and-swap: the status or compare register, Rs.
+    word & 0x3F00_0000 == 0x0800_0000 && field(16) == X16
+}
+
 /// Rejects the instructions the patch would overwrite if they can't be moved
 /// into the trampoline yet. `start` is the patch's offset from `target_address`.
 fn check_relocatable(target_address: *const u8, start: usize, words: &[u32]) -> Result<()> {
     for (i, &word) in words.iter().enumerate() {
         if let Some(name) = pc_relative_name(word) {
             return Err(HookError::NotRelocatable(format!("{name} ({word:#010x})")));
+        }
+        if writes_x16(word) {
+            return Err(HookError::ScratchRegisterInUse(format!("{word:#010x}")));
         }
         // A terminator before the last overwritten instruction means the
         // function ends inside the patch, and the patch would overwrite
@@ -406,6 +429,36 @@ mod tests {
                 kind: CodeRangeError::BeyondJumpRange,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn x16_writes_detected() {
+        // mov x16, x0; add x16, x0, #1; ldr x16, [sp]; ldr w16, [x0, #8]!;
+        // ldp x16, x17, [sp]; ldp x0, x16, [sp, #16]; stxr w16, x0, [x1]; movz x16, #1
+        for word in [
+            0xaa0003f0, 0x91000410, 0xf94003f0, 0xb8408c10, 0xa94047f0, 0xa94143e0, 0xc8107c20,
+            0xd2800030,
+        ] {
+            assert!(writes_x16(word), "{word:#010x}");
+        }
+        // mov x0, x16; mov x17, x0; add x0, x1, x16; ldr x0, [x16];
+        // stp x29, x30, [sp, #-16]!; ldp x0, x1, [sp]
+        for word in [
+            0xaa1003e0, 0xaa0003f1, 0x8b100020, 0xf9400200, 0xa9bf7bfd, 0xa94007e0,
+        ] {
+            assert!(!writes_x16(word), "{word:#010x}");
+        }
+    }
+
+    #[test]
+    fn x16_write_rejected_in_patch_range() {
+        let target = 0x1000 as *const u8;
+        let nop = 0xd503201f;
+        let mov_x16_x0 = 0xaa0003f0;
+        assert!(matches!(
+            check_relocatable(target, 0, &[nop, mov_x16_x0, nop, nop]),
+            Err(HookError::ScratchRegisterInUse(_))
         ));
     }
 }
