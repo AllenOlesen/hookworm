@@ -4,7 +4,10 @@ use crate::hook::validate_code_ptr;
 use std::slice;
 
 const INSTR_LEN: usize = 4;
-pub const JMP_LEN: usize = 5 * INSTR_LEN;
+/// Length of the shortest patch [`generate_abs_jmp`] produces (`movz` + `br`),
+/// and so the minimum `overwrite_size` of any hook. The real length depends on
+/// the destination address.
+pub const JMP_LEN: usize = 2 * INSTR_LEN;
 
 pub struct HookPrepareResult {
     pub trampoline_address: *const u8,
@@ -143,22 +146,30 @@ fn check_relocatable(target_address: *const u8, start: usize, words: &[u32]) -> 
 
 pub fn generate_abs_jmp(destination_address: *const u8) -> Vec<u8> {
     let addr = destination_address as u64;
-    let top_halfword = (addr >> 48) as u16;
-    let high_halfword = (addr >> 32) as u16;
-    let low_halfword = (addr >> 16) as u16;
-    let bottom_halfword = addr as u16;
 
     // We use X16 because linker stubs already clobber X16/X17, and BTI accepts br x16/17 at a bti c landing pad
     let scratch_reg = XReg::X16;
-    let generated_jump: [u32; 5] = [
-        movz(scratch_reg, top_halfword, Shift::Lsl48),
-        movk(scratch_reg, high_halfword, Shift::Lsl32),
-        movk(scratch_reg, low_halfword, Shift::Lsl16),
-        movk(scratch_reg, bottom_halfword, Shift::Lsl0),
-        br(scratch_reg),
-    ];
 
-    // The api expects a vector since we want to support different sized hooks for different situations
+    // movz zeroes the rest of the register, so only non-zero halfwords need an
+    // instruction: the first one found gets movz, the rest movk.
+    let mut generated_jump = Vec::with_capacity(5);
+    for shift in [Shift::Lsl0, Shift::Lsl16, Shift::Lsl32, Shift::Lsl48] {
+        let halfword = (addr >> (16 * shift as u32)) as u16;
+        if halfword == 0 {
+            continue;
+        }
+        generated_jump.push(if generated_jump.is_empty() {
+            movz(scratch_reg, halfword, shift)
+        } else {
+            movk(scratch_reg, halfword, shift)
+        });
+    }
+    // An all-zero address still needs one instruction to clear the register.
+    if generated_jump.is_empty() {
+        generated_jump.push(movz(scratch_reg, 0, Shift::Lsl0));
+    }
+    generated_jump.push(br(scratch_reg));
+
     generated_jump
         .into_iter()
         .flat_map(u32::to_le_bytes)
@@ -172,9 +183,11 @@ fn read_word(bytes: &[u8; INSTR_LEN]) -> u32 {
 
 pub fn prepare_inline_hook(
     target_address: *const u8,
-    _detour_address: *const u8,
+    detour_address: *const u8,
     target_len: Option<usize>,
 ) -> Result<HookPrepareResult> {
+    let hook_bytes = generate_abs_jmp(detour_address);
+
     validate_code_ptr(target_address, INSTR_LEN)?;
     let first = read_word(unsafe { &*target_address.cast::<[u8; INSTR_LEN]>() });
     let start = if must_stay_in_place(first) {
@@ -182,7 +195,7 @@ pub fn prepare_inline_hook(
     } else {
         0
     };
-    let needed = start + JMP_LEN;
+    let needed = start + hook_bytes.len();
 
     if let Some(len) = target_len
         && len < needed
@@ -289,5 +302,33 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn jmp_words(addr: u64) -> Vec<u32> {
+        let bytes = generate_abs_jmp(addr as *const u8);
+        let (chunks, rest) = bytes.as_chunks::<INSTR_LEN>();
+        assert!(rest.is_empty());
+        chunks.iter().map(read_word).collect()
+    }
+
+    #[test]
+    fn abs_jmp_skips_zero_halfwords() {
+        let br_x16 = 0xd61f0200;
+        // movz x16, #0x100
+        assert_eq!(jmp_words(0x100), [0xd2802010, br_x16]);
+        // movz x16, #0x1, lsl #16
+        assert_eq!(jmp_words(0x1_0000), [0xd2a00030, br_x16]);
+        // movz x16, #0x1234, lsl #16; movk x16, #0x7fff, lsl #32
+        assert_eq!(
+            jmp_words(0x7fff_1234_0000),
+            [0xd2a24690, 0xf2cffff0, br_x16]
+        );
+        // movz x16, #0xdef0; movk ... lsl #16; movk ... lsl #32; movk ... lsl #48
+        assert_eq!(
+            jmp_words(0x1234_5678_9abc_def0),
+            [0xd29bde10, 0xf2b35790, 0xf2cacf10, 0xf2e24690, br_x16]
+        );
+        // movz x16, #0
+        assert_eq!(jmp_words(0), [0xd2800010, br_x16]);
     }
 }
