@@ -202,3 +202,92 @@ pub fn prepare_inline_hook(
 
     todo!("aarch64 prologue relocation and trampoline")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Expected words come from GNU as 2.44 + objdump.
+
+    #[test]
+    fn hint_encodings() {
+        assert_eq!(PACIASP, 0xd503233f);
+        assert_eq!(PACIBSP, 0xd503237f);
+        assert_eq!(BTI_C, 0xd503245f);
+        assert_eq!(BTI_JC, 0xd50324df);
+    }
+
+    #[test]
+    fn stays_in_place() {
+        for word in [PACIASP, PACIBSP, BTI_C, BTI_JC] {
+            assert!(must_stay_in_place(word), "{word:#010x}");
+        }
+        // nop, paciaz, bti j, stp x29, x30, [sp, #-16]!
+        for word in [0xd503201f, 0xd503231f, 0xd503249f, 0xa9bf7bfd] {
+            assert!(!must_stay_in_place(word), "{word:#010x}");
+        }
+    }
+
+    #[test]
+    fn pc_relative_detected() {
+        let cases = [
+            (0x10000000, "adr"),           // adr x0, .
+            (0x90000009, "adrp"),          // adrp x9, .
+            (0x14000000, "b/bl"),          // b .
+            (0x94000000, "b/bl"),          // bl .
+            (0x54000000, "b.cond"),        // b.eq .
+            (0xb4000000, "cbz/cbnz"),      // cbz x0, .
+            (0x35000003, "cbz/cbnz"),      // cbnz w3, .
+            (0xb6f80000, "tbz/tbnz"),      // tbz x0, #63, .
+            (0x37000001, "tbz/tbnz"),      // tbnz w1, #0, .
+            (0x58000000, "ldr (literal)"), // ldr x0, .
+            (0x18000005, "ldr (literal)"), // ldr w5, .
+            (0x98000002, "ldr (literal)"), // ldrsw x2, .
+            (0x9c000000, "ldr (literal)"), // ldr q0, .
+            (0xd8000000, "ldr (literal)"), // prfm pldl1keep, .
+        ];
+        for (word, name) in cases {
+            assert_eq!(pc_relative_name(word), Some(name), "{word:#010x}");
+        }
+    }
+
+    #[test]
+    fn ordinary_prologue_not_pc_relative() {
+        // mov x29, sp; stp x29, x30, [sp, #-16]!; sub sp, sp, #0x40;
+        // ldr x0, [x1]; ldr x0, [x1, #8]!; add x0, x1, x2; br x16; ret; blr x8
+        for word in [
+            0x910003fd, 0xa9bf7bfd, 0xd10103ff, 0xf9400020, 0xf8408c20, 0x8b020020, 0xd61f0200,
+            0xd65f03c0, 0xd63f0100,
+        ] {
+            assert_eq!(pc_relative_name(word), None, "{word:#010x}");
+        }
+    }
+
+    #[test]
+    fn flow_terminators() {
+        // br x0, ret, retaa, braa x1, x2, eret
+        for word in [0xd61f0000, 0xd65f03c0, 0xd65f0bff, 0xd71f0822, 0xd69f03e0] {
+            assert!(is_flow_terminator(word), "{word:#010x}");
+        }
+        // blr x8, blraa x1, x2, stp x29, x30, [sp, #-16]!
+        for word in [0xd63f0100, 0xd73f0822, 0xa9bf7bfd] {
+            assert!(!is_flow_terminator(word), "{word:#010x}");
+        }
+    }
+
+    #[test]
+    fn terminator_as_last_overwritten_word_is_allowed() {
+        let target = 0x1000 as *const u8;
+        let ret = 0xd65f03c0;
+        let nop = 0xd503201f;
+        assert!(check_relocatable(target, 0, &[nop, nop, nop, nop, ret]).is_ok());
+        assert!(matches!(
+            check_relocatable(target, 0, &[nop, ret, nop, nop, nop]),
+            Err(HookError::PrologueTooShort {
+                covered: 8,
+                needed: 20,
+                ..
+            })
+        ));
+    }
+}
