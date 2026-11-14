@@ -339,6 +339,12 @@ write; a thread executing the target mid-patch can observe a partial
 JMP and branch to garbage. Best practice: install hooks during process
 startup before spawning workers; tear them down after joining.
 
+"Executing the target" includes threads blocked in a system call, or inside a
+function the target called, from within the patched bytes (common in short
+libc syscall wrappers). Those threads can wait there indefinitely and crash
+when they return into the patch, so a moment when the target seems idle isn't
+enough.
+
 `TypedHook<F>` is `Send + Sync` because an internal `Mutex` serializes its
 own bookkeeping, but that does not make its lifecycle methods safe to race:
 `enable` / `disable` / `uninstall` take `&self` and are `unsafe fn`, and the

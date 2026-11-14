@@ -170,7 +170,10 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 ///   concurrent calls would race on the `munmap`.
 /// - **Target execution is global.** Even if you serialize access to the `InlineHook`
 ///   struct, the *target function* can still be running on any thread at the moment
-///   you patch it.
+///   you patch it. That includes threads blocked in a system call, or inside a
+///   function the target called, from within the patched bytes: they can wait there
+///   indefinitely and crash when they return into the patch, so a moment when the
+///   target seems idle isn't enough.
 ///
 /// ## Recommended usage
 ///
