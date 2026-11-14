@@ -1,13 +1,12 @@
 #![allow(clippy::unusual_byte_groupings)]
-use crate::hook::error::{HookError, Result};
+use crate::hook::error::{CodeRangeError, HookError, Result};
 use crate::hook::validate_code_ptr;
 use std::slice;
 
 const INSTR_LEN: usize = 4;
-/// Length of the shortest patch [`generate_abs_jmp`] produces (`movz` + `br`),
-/// and so the minimum `overwrite_size` of any hook. The real length depends on
-/// the destination address.
-pub const JMP_LEN: usize = 2 * INSTR_LEN;
+/// Length of the patch [`generate_abs_jmp`] produces, and so the minimum
+/// `overwrite_size` of any hook.
+pub const JMP_LEN: usize = 4 * INSTR_LEN;
 
 pub struct HookPrepareResult {
     pub trampoline_address: *const u8,
@@ -49,6 +48,7 @@ const MOVK_X: u32 = 0b_1_11_100101_00_0000000000000000_00000;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[rustfmt::skip]
+#[allow(dead_code, reason = "full set of hw values kept so encoders can use any shift")]
 pub enum Shift {
     Lsl0 = 0, Lsl16, Lsl32, Lsl48 = 3
 }
@@ -144,31 +144,37 @@ fn check_relocatable(target_address: *const u8, start: usize, words: &[u32]) -> 
     Ok(())
 }
 
+/// Highest address [`generate_abs_jmp`] can encode. User-space addresses fit in
+/// 48 bits, so the patch skips the top halfword.
+const MAX_JUMP_ADDRESS: u64 = (1 << 48) - 1;
+
+fn check_jump_range(address: *const u8) -> Result<()> {
+    if address as u64 > MAX_JUMP_ADDRESS {
+        return Err(HookError::InvalidCodeRange {
+            address: address as usize,
+            kind: CodeRangeError::BeyondJumpRange,
+        });
+    }
+    Ok(())
+}
+
+/// Always exactly [`JMP_LEN`] bytes: the shared hook code writes jumps to the
+/// detour and to the trampoline over the same range, so they must be the same size.
 pub fn generate_abs_jmp(destination_address: *const u8) -> Vec<u8> {
     let addr = destination_address as u64;
+    debug_assert!(
+        addr <= MAX_JUMP_ADDRESS,
+        "{addr:#x} needs more than 48 bits"
+    );
 
     // We use X16 because linker stubs already clobber X16/X17, and BTI accepts br x16/17 at a bti c landing pad
     let scratch_reg = XReg::X16;
-
-    // movz zeroes the rest of the register, so only non-zero halfwords need an
-    // instruction: the first one found gets movz, the rest movk.
-    let mut generated_jump = Vec::with_capacity(5);
-    for shift in [Shift::Lsl0, Shift::Lsl16, Shift::Lsl32, Shift::Lsl48] {
-        let halfword = (addr >> (16 * shift as u32)) as u16;
-        if halfword == 0 {
-            continue;
-        }
-        generated_jump.push(if generated_jump.is_empty() {
-            movz(scratch_reg, halfword, shift)
-        } else {
-            movk(scratch_reg, halfword, shift)
-        });
-    }
-    // An all-zero address still needs one instruction to clear the register.
-    if generated_jump.is_empty() {
-        generated_jump.push(movz(scratch_reg, 0, Shift::Lsl0));
-    }
-    generated_jump.push(br(scratch_reg));
+    let generated_jump: [u32; 4] = [
+        movz(scratch_reg, addr as u16, Shift::Lsl0),
+        movk(scratch_reg, (addr >> 16) as u16, Shift::Lsl16),
+        movk(scratch_reg, (addr >> 32) as u16, Shift::Lsl32),
+        br(scratch_reg),
+    ];
 
     generated_jump
         .into_iter()
@@ -186,7 +192,7 @@ pub fn prepare_inline_hook(
     detour_address: *const u8,
     target_len: Option<usize>,
 ) -> Result<HookPrepareResult> {
-    let hook_bytes = generate_abs_jmp(detour_address);
+    check_jump_range(detour_address)?;
 
     validate_code_ptr(target_address, INSTR_LEN)?;
     let first = read_word(unsafe { &*target_address.cast::<[u8; INSTR_LEN]>() });
@@ -195,7 +201,7 @@ pub fn prepare_inline_hook(
     } else {
         0
     };
-    let needed = start + hook_bytes.len();
+    let needed = start + JMP_LEN;
 
     if let Some(len) = target_len
         && len < needed
@@ -312,23 +318,34 @@ mod tests {
     }
 
     #[test]
-    fn abs_jmp_skips_zero_halfwords() {
+    fn abs_jmp_is_fixed_length() {
         let br_x16 = 0xd61f0200;
-        // movz x16, #0x100
-        assert_eq!(jmp_words(0x100), [0xd2802010, br_x16]);
-        // movz x16, #0x1, lsl #16
-        assert_eq!(jmp_words(0x1_0000), [0xd2a00030, br_x16]);
-        // movz x16, #0x1234, lsl #16; movk x16, #0x7fff, lsl #32
+        // movz x16, #0x100; movk x16, #0, lsl #16; movk x16, #0, lsl #32
+        assert_eq!(
+            jmp_words(0x100),
+            [0xd2802010, 0xf2a00010, 0xf2c00010, br_x16]
+        );
+        // movz x16, #0; movk x16, #0x1234, lsl #16; movk x16, #0x7fff, lsl #32
         assert_eq!(
             jmp_words(0x7fff_1234_0000),
-            [0xd2a24690, 0xf2cffff0, br_x16]
+            [0xd2800010, 0xf2a24690, 0xf2cffff0, br_x16]
         );
-        // movz x16, #0xdef0; movk ... lsl #16; movk ... lsl #32; movk ... lsl #48
+        // movz x16, #0xdef0; movk x16, #0x9abc, lsl #16; movk x16, #0x5678, lsl #32
         assert_eq!(
-            jmp_words(0x1234_5678_9abc_def0),
-            [0xd29bde10, 0xf2b35790, 0xf2cacf10, 0xf2e24690, br_x16]
+            jmp_words(0x5678_9abc_def0),
+            [0xd29bde10, 0xf2b35790, 0xf2cacf10, br_x16]
         );
-        // movz x16, #0
-        assert_eq!(jmp_words(0), [0xd2800010, br_x16]);
+    }
+
+    #[test]
+    fn jump_range_rejects_above_48_bits() {
+        assert!(check_jump_range(MAX_JUMP_ADDRESS as *const u8).is_ok());
+        assert!(matches!(
+            check_jump_range((MAX_JUMP_ADDRESS + 1) as *const u8),
+            Err(HookError::InvalidCodeRange {
+                kind: CodeRangeError::BeyondJumpRange,
+                ..
+            })
+        ));
     }
 }

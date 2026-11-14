@@ -194,6 +194,11 @@ pub enum CodeRangeError {
     /// forbids.
     #[error("code range length exceeds isize::MAX")]
     LengthExceedsIsizeMax,
+
+    /// A jump destination (detour or trampoline) is outside the range the
+    /// architecture's jump stub can encode: the low 48 bits on AArch64.
+    #[error("address is outside the range the jump stub can encode")]
+    BeyondJumpRange,
 }
 
 impl HookError {
