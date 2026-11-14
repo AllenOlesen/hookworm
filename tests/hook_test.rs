@@ -237,13 +237,16 @@ fn test_install_at_rejects_too_short_target_len() {
             Some(4),
         )
     };
+    // x86_64: 6-byte JMP + 8-byte absolute address. aarch64: movz/movk/movk + br
+    // (this target has no BTI/PAC instruction at its start to skip over).
+    #[cfg(target_arch = "x86_64")]
+    let expected_needed = 14;
+    #[cfg(target_arch = "aarch64")]
+    let expected_needed = 16;
     match result.unwrap_err() {
         hook::HookError::TargetTooShort { len, needed, .. } => {
             assert_eq!(len, 4);
-            assert_eq!(
-                needed, 14,
-                "hook stub is 6-byte JMP + 8-byte absolute address"
-            );
+            assert_eq!(needed, expected_needed);
         }
         other => panic!("expected TargetTooShort, got {other:?}"),
     }

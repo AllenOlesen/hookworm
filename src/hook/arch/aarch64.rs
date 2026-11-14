@@ -1,5 +1,6 @@
 #![allow(clippy::unusual_byte_groupings)]
 use crate::hook::error::{CodeRangeError, HookError, Result};
+use crate::hook::os;
 use crate::hook::validate_code_ptr;
 use std::arch::asm;
 use std::slice;
@@ -257,7 +258,24 @@ pub fn prepare_inline_hook(
     let words: Vec<u32> = chunks.iter().map(read_word).collect();
     check_relocatable(target_address, start, &words)?;
 
-    todo!("aarch64 prologue relocation and trampoline")
+    // The trampoline starts with the original bytes verbatim (uninstall restores
+    // them from here), then jumps back to the first instruction after them.
+    // validate_code_ptr above already rejected target + needed overflowing.
+    let return_address = (target_address as usize + needed) as *const u8;
+    let mut trampoline = patched.to_vec();
+    trampoline.extend(generate_abs_jmp(return_address));
+
+    let trampoline_address = os::alloc_executable(&trampoline)?;
+    unsafe { flush_icache(trampoline_address, trampoline.len()) };
+
+    log::debug!("trampoline placed @ {trampoline_address:p} (overwrite_size={needed})");
+
+    Ok(HookPrepareResult {
+        trampoline_address,
+        overwrite_size: needed,
+        trampoline_size: trampoline.len(),
+        hook_bytes: generate_abs_jmp(detour_address),
+    })
 }
 
 #[cfg(test)]
