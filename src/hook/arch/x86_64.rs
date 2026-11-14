@@ -70,6 +70,9 @@ unsafe fn decode_one_instruction(
 
 pub struct HookPrepareResult {
     pub trampoline_address: *const u8,
+    /// Where the jump is written, as an offset into the overwritten range.
+    /// Bytes before it stay in place (and are also copied to the trampoline).
+    pub patch_offset: usize,
     pub overwrite_size: usize,
     pub trampoline_size: usize,
     pub hook_bytes: Vec<u8>,
@@ -217,6 +220,7 @@ pub fn prepare_inline_hook(
 
     Ok(HookPrepareResult {
         trampoline_address,
+        patch_offset: 0,
         overwrite_size,
         trampoline_size,
         hook_bytes,

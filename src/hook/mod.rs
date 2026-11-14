@@ -204,6 +204,9 @@ pub struct InlineHook {
     // installed state, or Drop/uninstall could release (or fail to release) a
     // reservation that isn't theirs.
     range_reserved: bool,
+    // The jump is written at target_address + patch_offset; bytes before it (e.g. an
+    // AArch64 BTI landing pad) are left in place.
+    patch_offset: usize,
     overwrite_size: usize,
     target_address: *mut u8,
     detour_address: *const u8,
@@ -295,6 +298,7 @@ impl InlineHook {
             detour_address: detour,
             trampoline_address: prepared.trampoline_address,
             trampoline_size: prepared.trampoline_size,
+            patch_offset: prepared.patch_offset,
             overwrite_size: prepared.overwrite_size,
         };
 
@@ -305,7 +309,10 @@ impl InlineHook {
         reserve_range(target as usize, prepared.overwrite_size)?;
         hook.range_reserved = true;
 
-        write_code(target, &prepared.hook_bytes)?;
+        write_code(
+            target.wrapping_add(prepared.patch_offset),
+            &prepared.hook_bytes,
+        )?;
 
         log::debug!("installed hook for '{name}' at {target:p} -> {detour:p}");
 
@@ -399,7 +406,7 @@ impl InlineHook {
             return Err(HookError::InvalidState("hook is already enabled"));
         }
         let patch = arch::generate_abs_jmp(self.detour_address);
-        write_code(self.target_address, &patch)?;
+        write_code(self.target_address.wrapping_add(self.patch_offset), &patch)?;
         self.active = true;
         Ok(())
     }
@@ -417,8 +424,10 @@ impl InlineHook {
         if !self.active {
             return Err(HookError::InvalidState("hook is already disabled"));
         }
-        let patch = arch::generate_abs_jmp(self.trampoline_address);
-        write_code(self.target_address, &patch)?;
+        // The bytes before patch_offset already ran in place, so skip their copies at
+        // the start of the trampoline.
+        let patch = arch::generate_abs_jmp(self.trampoline_address.wrapping_add(self.patch_offset));
+        write_code(self.target_address.wrapping_add(self.patch_offset), &patch)?;
         self.active = false;
         Ok(())
     }
@@ -483,6 +492,7 @@ impl fmt::Debug for InlineHook {
             .field("target_address", &self.target_address)
             .field("detour_address", &self.detour_address)
             .field("trampoline_address", &self.trampoline_address)
+            .field("patch_offset", &self.patch_offset)
             .field("overwrite_size", &self.overwrite_size)
             .field("trampoline_size", &self.trampoline_size)
             .finish()
@@ -1250,6 +1260,7 @@ mod drop_tests {
                 installed: true,
                 active: false, // skip disable() so uninstall() goes straight to the restore
                 range_reserved: false, // this test never calls reserve_range
+                patch_offset: 0,
                 overwrite_size: 14,
                 target_address: UNMAPPABLE_TARGET,
                 detour_address: std::ptr::null(),
@@ -1554,6 +1565,7 @@ mod hook_registry_tests {
             installed: false,
             active: false,
             range_reserved: false,
+            patch_offset: 0,
             overwrite_size: 0x0E,
             target_address: address as *mut u8,
             detour_address: std::ptr::null(),

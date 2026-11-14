@@ -275,6 +275,69 @@ fn test_install_at_accepts_sufficient_target_len() {
     hook.uninstall().expect("uninstall should succeed");
 }
 
+// A target that starts with a BTI landing pad, written in assembly because the
+// compiler only emits one under branch protection. `bti c` is a NOP on CPUs
+// without BTI, so this runs anywhere.
+#[cfg(target_arch = "aarch64")]
+std::arch::global_asm!(
+    ".text",
+    ".p2align 2",
+    ".globl hookworm_test_bti_target",
+    ".type hookworm_test_bti_target, %function",
+    "hookworm_test_bti_target:",
+    "bti c",
+    "mov x0, #30",
+    "add x0, x0, #1",
+    "add x0, x0, #2",
+    "add x0, x0, #3",
+    "ret",
+);
+
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" {
+    fn hookworm_test_bti_target() -> u64;
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn test_landing_pad_stays_in_place() {
+    const BTI_C: [u8; 4] = 0xd503245f_u32.to_le_bytes();
+    let target = hookworm_test_bti_target as *mut u8;
+    let call = || unsafe { hookworm_test_bti_target() };
+    let first_word = || unsafe { *target.cast::<[u8; 4]>() };
+
+    let mut hook = unsafe {
+        hook::InlineHook::install_at(
+            "hookworm_test_bti_target",
+            target,
+            test_destination as *const u8,
+            None,
+        )
+    }
+    .expect("failed to install hook");
+    assert_eq!(first_word(), BTI_C, "install overwrote the landing pad");
+    assert_eq!(call(), HOOKED_RESULT, "hook was not called");
+
+    hook.disable().expect("disable should succeed");
+    assert_eq!(first_word(), BTI_C, "disable overwrote the landing pad");
+    assert_eq!(
+        call(),
+        ORIGINAL_RESULT,
+        "disabled hook should run the original"
+    );
+
+    hook.enable().expect("enable should succeed");
+    assert_eq!(first_word(), BTI_C, "enable overwrote the landing pad");
+    assert_eq!(call(), HOOKED_RESULT, "re-enabled hook was not called");
+
+    hook.uninstall().expect("uninstall should succeed");
+    assert_eq!(
+        call(),
+        ORIGINAL_RESULT,
+        "uninstall should restore the original"
+    );
+}
+
 #[test]
 fn test_uninstall_twice_returns_error() {
     let mut hook = install!(test_target_uninstall_twice);

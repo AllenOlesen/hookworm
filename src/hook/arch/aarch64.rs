@@ -12,6 +12,9 @@ pub const JMP_LEN: usize = 4 * INSTR_LEN;
 
 pub struct HookPrepareResult {
     pub trampoline_address: *const u8,
+    /// Where the jump is written, as an offset into the overwritten range.
+    /// Bytes before it stay in place (and are also copied to the trampoline).
+    pub patch_offset: usize,
     pub overwrite_size: usize,
     pub trampoline_size: usize,
     pub hook_bytes: Vec<u8>,
@@ -272,6 +275,7 @@ pub fn prepare_inline_hook(
 
     Ok(HookPrepareResult {
         trampoline_address,
+        patch_offset: start,
         overwrite_size: needed,
         trampoline_size: trampoline.len(),
         hook_bytes: generate_abs_jmp(detour_address),
