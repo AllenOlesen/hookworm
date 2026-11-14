@@ -45,7 +45,7 @@ pub enum HookError {
     #[error("name '{0}' contains an interior NUL byte")]
     InvalidName(String),
 
-    /// The target's prologue is too short to hold the 14-byte JMP stub: a
+    /// The target's prologue is too short to hold the jump stub: a
     /// control-flow terminator was reached before covering enough bytes. The
     /// function cannot be inline-hooked — use a different technique (GOT/IAT).
     #[error(

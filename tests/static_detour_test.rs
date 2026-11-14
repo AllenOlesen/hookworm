@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 // Each test uses its own target function — hooks mutate prologue bytes in memory,
 // so two tests sharing a target would step on each other's installs/uninstalls.
 // A one-line body like `x * 2` optimizes down to a couple of bytes — too short
-// for the 14-byte hook stub — so each target chains a few ops, matching the
+// for the hook stub — so each target chains a few ops, matching the
 // shape used throughout hookworm's own doctests (e.g. TypedHook's, in
 // src/hook/mod.rs). Each target's constant differs so release builds can't
 // identical-code-fold them into one shared function.

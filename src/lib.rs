@@ -1,9 +1,10 @@
 //! Runtime inline function hooking for x86_64 Linux and Windows.
 //!
-//! `hookworm` patches a function's prologue with a 14-byte absolute JMP that
-//! redirects execution to a detour of your choosing. The target's displaced
-//! instructions are copied to a trampoline you can call to invoke the
-//! original behavior, so detours can observe-and-forward as well as replace.
+//! `hookworm` patches a function's prologue with an absolute jump (14 bytes on
+//! x86_64, 16 on aarch64) that redirects execution to a detour of your choosing.
+//! The target's displaced instructions are copied to a trampoline you can call
+//! to invoke the original behavior, so detours can observe-and-forward as well
+//! as replace.
 //!
 //! ## Quick start
 //!
@@ -19,7 +20,7 @@
 //! static COMPUTE_HOOK: OnceLock<TypedHook<ComputeFn>> = OnceLock::new();
 //!
 //! // A one-line body like `x * 2` optimizes down to a couple of bytes — too
-//! // short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+//! // short for the hook stub. Chaining a few ops keeps the compiled
 //! // prologue long enough to hook in a release build.
 //! #[inline(never)]
 //! extern "C" fn compute(x: i32) -> i32 {
@@ -79,18 +80,18 @@
 //! limitations the library does not try to paper over:
 //!
 //! - **Single-threaded install / uninstall.** Patching is a non-atomic
-//!   ~14-byte write; a thread executing the target mid-patch can observe a
+//!   multi-byte write; a thread executing the target mid-patch can observe a
 //!   half-written JMP. Quiesce workers, or install during startup before
 //!   spawning them.
-//! - **Target prologue ≥ ~14 bytes** of non-terminating instructions. Leaf
-//!   functions shorter than the JMP stub are detected and rejected.
+//! - **Target prologue at least as long as the jump stub**, in non-terminating
+//!   instructions. Leaf functions shorter than the stub are detected and rejected.
 //! - **No relative instructions** in the displaced prologue. RIP-relative
 //!   operands and relative jumps or calls (including a conditional early-return
-//!   jump) in the first ~14 bytes are rejected, not relocated. Classic
+//!   jump) in the overwritten bytes are rejected, not relocated. Classic
 //!   `push rbp; mov rbp, rsp; sub rsp, N` prologues have none.
 //! - **No jumps back into the prologue.** If code later in the target branches
 //!   back past the entry point into the overwritten bytes (a loop whose head
-//!   sits in the first ~14 bytes, say), it lands mid-JMP once hooked. This isn't
+//!   sits in the overwritten bytes, say), it lands mid-jump once hooked. This isn't
 //!   detected.
 //!
 //! See [`hook::InlineHook`]'s rustdoc for the complete constraints

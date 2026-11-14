@@ -7,9 +7,9 @@ use hookworm::hook;
 // #[no_mangle] / -rdynamic is needed for the cross-platform tests.
 
 // `seed` (line!(), unique per call site) is routed through black_box so
-// release builds can't constant-fold the body down below the 14-byte JMP
-// stub, or identical-code-fold this target with the other targets this
-// macro defines — both of which defeated per-target hook isolation.
+// release builds can't constant-fold the body down below the jump stub, or
+// identical-code-fold this target with the other targets this macro
+// defines — both of which defeated per-target hook isolation.
 macro_rules! define_target {
     ($name:ident) => {
         #[inline(never)]
@@ -226,7 +226,7 @@ fn test_double_install_returns_error() {
 
 #[test]
 fn test_install_at_rejects_too_short_target_len() {
-    // A caller-supplied length shorter than the ~14-byte JMP stub is rejected
+    // A caller-supplied length shorter than the jump stub is rejected
     // up front, even though this target's real prologue would pass the
     // flow-terminator heuristic just fine.
     let result = unsafe {
@@ -837,7 +837,7 @@ fn test_resolve_symbol_interior_nul_returns_invalid_name() {
 // install_at_export routes through resolve_export_in (cross-module lookup)
 // then install_at (already well-covered). We test resolve_export_in directly
 // rather than installing on a specific system-library export — function sizes
-// vary across OS library versions and the ≥14-byte prologue requirement rejects
+// vary across OS library versions and the minimum prologue length rejects
 // some leaf functions (e.g. glibc 2.38's `abs` is 12 bytes). The install path is
 // already proven by the existing install_at tests; what these add is the
 // cross-module resolution, which we exercise explicitly on each OS.

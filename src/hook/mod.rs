@@ -153,8 +153,8 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 ///
 /// Install checks only the instructions it displaces, not the rest of the target. If
 /// later code branches back to an address inside `[target + 1, target +
-/// overwrite_size)` — a loop whose head sits in the first ~14 bytes, for example —
-/// that branch lands in the middle of the JMP stub once the hook is installed, and
+/// overwrite_size)` — a loop whose head sits in the overwritten bytes, for example —
+/// that branch lands in the middle of the jump stub once the hook is installed, and
 /// runs garbage. `install` still succeeds.
 ///
 /// ## Threading
@@ -163,7 +163,7 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// This is intentional — hooking is fundamentally thread-hostile:
 ///
 /// - **Non-atomic patches.** `enable` / `disable` / `uninstall` rewrite the target's
-///   prologue via a ~14-byte `copy_nonoverlapping`. Another thread executing the
+///   prologue via a multi-byte `copy_nonoverlapping`. Another thread executing the
 ///   hooked function at the same instant may observe a half-written JMP and branch
 ///   to garbage. There is no cross-thread coordination in this library.
 /// - **No shared-state protection.** `uninstall` frees the trampoline mapping;
@@ -241,7 +241,7 @@ impl InlineHook {
     /// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
     ///
     /// `target_len`, if known, is the caller-supplied length of the target function
-    /// in bytes. When it's shorter than the ~14-byte JMP stub, the target is rejected
+    /// in bytes. When it's shorter than the jump stub, the target is rejected
     /// with [`HookError::TargetTooShort`] before any prologue decoding, instead of
     /// depending on the flow-terminator heuristic below — which only catches a `ret` /
     /// unconditional `jmp` / `ud2` and misses a straight-line body that runs past the
@@ -251,11 +251,12 @@ impl InlineHook {
     ///
     /// # Safety
     /// `target` must point to a valid function entry point. The target's prologue must
-    /// have at least **~14 bytes** of non-terminating instructions to fit the absolute-JMP
-    /// stub. Without a `target_len`, the engine refuses to install if it detects a
-    /// `ret` / unconditional `jmp` / `ud2` before reaching that threshold, but cannot
-    /// catch a function that ends without a terminator in its first 14 bytes — supplying
-    /// `target_len` closes that gap. A function actually shorter than ~14 bytes still
+    /// have enough non-terminating instructions to fit the absolute jump stub (14 bytes
+    /// on x86_64, 16 on aarch64). Without a `target_len`, the engine refuses to install
+    /// if it detects a `ret` / unconditional `jmp` / `ud2` before reaching that
+    /// threshold, but cannot catch a function that ends without a terminator in the
+    /// overwritten bytes — supplying `target_len` closes that gap. A function actually
+    /// shorter than the stub still
     /// can't be inline-hooked; use a different technique (GOT/IAT, trampoline at a
     /// larger landing pad) instead.
     ///
@@ -341,7 +342,7 @@ impl InlineHook {
     /// # Safety
     /// Same as [`Self::install_at`]: `detour` must have a calling convention
     /// compatible with the target. The resolved target must be a valid function
-    /// entry point with ~14 bytes of non-terminating prologue.
+    /// entry point with a non-terminating prologue at least as long as the jump stub.
     ///
     /// # Errors
     /// Returns `Err` if the module isn't loaded, the export isn't found, or
@@ -394,7 +395,7 @@ impl InlineHook {
 
     /// Re-route the target to the detour after a previous `disable`.
     ///
-    /// Performs a non-atomic ~14-byte write to the target prologue. See [`InlineHook`]'s
+    /// Performs a non-atomic multi-byte write to the target prologue. See [`InlineHook`]'s
     /// threading notes — this write races with any thread currently executing the target.
     pub fn enable(&mut self) -> Result<()> {
         if !self.installed {
@@ -413,7 +414,7 @@ impl InlineHook {
 
     /// Re-route the target to the trampoline so calls run the original code.
     ///
-    /// Performs a non-atomic ~14-byte write to the target prologue. See [`InlineHook`]'s
+    /// Performs a non-atomic multi-byte write to the target prologue. See [`InlineHook`]'s
     /// threading notes — this write races with any thread currently executing the target.
     pub fn disable(&mut self) -> Result<()> {
         if !self.installed {
@@ -782,7 +783,7 @@ mod detour_macro_tests {
 /// static FOO_HOOK: OnceLock<TypedHook<FooFn>> = OnceLock::new();
 ///
 /// // A one-line body like `x * 2` optimizes down to a couple of bytes — too
-/// // short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+/// // short for the hook stub. Chaining a few ops keeps the compiled
 /// // prologue long enough to hook in a release build.
 /// #[inline(never)]
 /// extern "C" fn real_foo(x: i32) -> i32 {
@@ -887,7 +888,7 @@ impl<F: Copy> TypedHook<F> {
     ///
     /// # Safety
     /// Same as [`InlineHook::install_at`]: `target` must point to a valid function
-    /// entry point with at least ~14 bytes of non-terminating prologue, and the
+    /// entry point with a non-terminating prologue at least as long as the jump stub, and the
     /// detour's calling convention must match the target's. `F` must be a
     /// pointer-sized function pointer type — the const assert below enforces the
     /// size, but call-convention compatibility is the caller's responsibility.

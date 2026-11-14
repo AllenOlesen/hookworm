@@ -83,7 +83,7 @@ fn main() -> hook::Result<()> {
     assert_eq!(black_box(compute(black_box(5))), 166);
 
     // SAFETY: `compute` is a valid function entry point with a prologue
-    // larger than 14 bytes; `my_detour` has the same signature.
+    // longer than the jump stub; `my_detour` has the same signature.
     let _hook = unsafe {
         hook::InlineHook::install_at(
             "compute",
@@ -111,7 +111,7 @@ Win32 functions for clarity and portability.
 use hookworm::hook;
 
 // A one-line body like `arg * 3` optimizes down to a couple of bytes — too
-// short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+// short for the hook stub. Chaining a few ops keeps the compiled
 // prologue long enough to hook in a release build.
 #[inline(never)]
 extern "system" fn my_message_box(arg: i32) -> i32 {
@@ -198,7 +198,7 @@ type ComputeFn = extern "C" fn(i32) -> i32;
 static COMPUTE_HOOK: OnceLock<TypedHook<ComputeFn>> = OnceLock::new();
 
 // A one-line body like `x * 2` optimizes down to a couple of bytes — too
-// short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+// short for the hook stub. Chaining a few ops keeps the compiled
 // prologue long enough to hook in a release build.
 #[inline(never)]
 extern "C" fn compute(x: i32) -> i32 {
@@ -267,7 +267,7 @@ works:
 use hookworm::hook;
 
 // A one-line body like a bare literal optimizes down to a couple of bytes —
-// too short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+// too short for the hook stub. Chaining a few ops keeps the compiled
 // prologue long enough to hook in a release build. `black_box` on the seed
 // keeps the whole chain from folding to a single constant, since this
 // function (unlike the examples above) takes no runtime argument to anchor
@@ -334,7 +334,7 @@ clean crash.
 ### Threading
 
 `InlineHook` and `TypedHook` are only safe to install / enable / disable /
-uninstall from a single thread. The patch itself is a non-atomic ~14-byte
+uninstall from a single thread. The patch itself is a non-atomic multi-byte
 write; a thread executing the target mid-patch can observe a partial
 JMP and branch to garbage. Best practice: install hooks during process
 startup before spawning workers; tear them down after joining.
@@ -357,7 +357,7 @@ page: the underlying page-protection toggle (`mprotect` on Linux,
 `VirtualProtect` on Windows) is serialized process-wide, so one hook's
 write can't land on a page another hook just made read-only.
 
-Writing the ~14-byte JMP stub over the target briefly makes its page
+Writing the jump stub over the target briefly makes its page
 R|W|X (`mprotect(PROT_READ|PROT_WRITE|PROT_EXEC)` / `VirtualProtect
 PAGE_EXECUTE_READWRITE`), unlike the trampoline. A code page almost always
 holds more than one function, and any of them may be executing on another
@@ -369,16 +369,18 @@ similar) will reject the target patch and no hook can be installed.
 
 ### Target function requirements
 
-- Entry point must have at least ~14 bytes of non-terminating instructions.
-  Very small leaf functions (e.g. `mov eax, X; ret` in 5 bytes) will be
-  rejected at install time with a clear error.
-- Prologue must not contain relative instructions in the first 14 bytes:
+- Entry point must have enough non-terminating instructions to hold the jump
+  stub: 14 bytes on x86_64, 16 on aarch64 (20 if the function starts with a
+  BTI or PAC instruction, which is left in place). Very small leaf functions
+  (e.g. `mov eax, X; ret` in 5 bytes) will be rejected at install time with a
+  clear error.
+- Prologue must not contain relative instructions in the overwritten bytes:
   RIP-relative operands, or relative jumps and calls (including a
   conditional early-return jump). They're rejected, not relocated. Classic
   `push rbp; mov rbp, rsp; sub rsp, N` prologues have none.
-- No code later in the function may jump back into its first 14 bytes, past
+- No code later in the function may jump back into the overwritten bytes, past
   the entry point (a loop whose head sits there, for example). Once hooked, that jump lands in
-  the middle of the JMP stub. This isn't detected at install time.
+  the middle of the jump stub. This isn't detected at install time.
 - If a caller can see the target's body at compile time and calls it
   directly, mark the target `#[inline(never)]`. The patch only takes effect
   at the target's own address — a call site the compiler inlined the
