@@ -182,8 +182,9 @@ fn writes_x16(word: u32) -> bool {
     if word & 0x3A00_0000 == 0x2800_0000 && field(10) == X16 {
         return true;
     }
-    // Load/store exclusive and compare-and-swap: the status or compare register, Rs.
-    word & 0x3F00_0000 == 0x0800_0000 && field(16) == X16
+    // Load/store exclusive and compare-and-swap: the status or compare register,
+    // Rs, and for exclusive pairs the second register, Rt2.
+    word & 0x3F00_0000 == 0x0800_0000 && (field(16) == X16 || field(10) == X16)
 }
 
 /// Rejects the instructions the patch would overwrite if they can't be moved
@@ -580,17 +581,18 @@ mod tests {
     #[test]
     fn x16_writes_detected() {
         // mov x16, x0; add x16, x0, #1; ldr x16, [sp]; ldr w16, [x0, #8]!;
-        // ldp x16, x17, [sp]; ldp x0, x16, [sp, #16]; stxr w16, x0, [x1]; movz x16, #1
+        // ldp x16, x17, [sp]; ldp x0, x16, [sp, #16]; stxr w16, x0, [x1]; movz x16, #1;
+        // ldxp x0, x16, [x1]; ldaxp x16, x1, [x2]
         for word in [
             0xaa0003f0, 0x91000410, 0xf94003f0, 0xb8408c10, 0xa94047f0, 0xa94143e0, 0xc8107c20,
-            0xd2800030,
+            0xd2800030, 0xc87f4020, 0xc87f8450,
         ] {
             assert!(writes_x16(word), "{word:#010x}");
         }
         // mov x0, x16; mov x17, x0; add x0, x1, x16; ldr x0, [x16];
-        // stp x29, x30, [sp, #-16]!; ldp x0, x1, [sp]
+        // stp x29, x30, [sp, #-16]!; ldp x0, x1, [sp]; ldxp x0, x1, [x2]
         for word in [
-            0xaa1003e0, 0xaa0003f1, 0x8b100020, 0xf9400200, 0xa9bf7bfd, 0xa94007e0,
+            0xaa1003e0, 0xaa0003f1, 0x8b100020, 0xf9400200, 0xa9bf7bfd, 0xa94007e0, 0xc87f0440,
         ] {
             assert!(!writes_x16(word), "{word:#010x}");
         }
