@@ -22,6 +22,10 @@ pub type PageFlags = i32;
 #[cfg(target_arch = "aarch64")]
 const PROT_BTI: PageFlags = 0x10;
 
+/// AT_HWCAP2 bit for BTI (`asm/hwcap.h`).
+#[cfg(target_arch = "aarch64")]
+const HWCAP2_BTI: u64 = 1 << 17;
+
 /// The address range at the start of a `/proc/self/maps` or `smaps` mapping line.
 fn parse_range(line: &[u8]) -> Option<(usize, usize)> {
     let range = line.split(|&byte| byte == b' ').next()?;
@@ -91,10 +95,14 @@ fn query_protection(pages: &[usize]) -> Result<Vec<PageFlags>> {
         }
     }
 
+    // Reading smaps makes each query several times slower, and without BTI in
+    // the CPU no page can be guarded.
     #[cfg(target_arch = "aarch64")]
-    for (flags, guarded) in flags.iter_mut().zip(query_bti(pages)?) {
-        if guarded {
-            *flags |= PROT_BTI;
+    if unsafe { libc::getauxval(libc::AT_HWCAP2) } as u64 & HWCAP2_BTI != 0 {
+        for (flags, guarded) in flags.iter_mut().zip(query_bti(pages)?) {
+            if guarded {
+                *flags |= PROT_BTI;
+            }
         }
     }
 
