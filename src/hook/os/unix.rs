@@ -17,9 +17,25 @@ pub fn page_size() -> Result<usize> {
 /// A page's `PROT_*` protection flags.
 pub type PageFlags = i32;
 
+/// arm64's mprotect clears a page's BTI guard unless this is passed again
+/// (`asm/mman.h`), so it's carried through `make_writable` and the restore.
+#[cfg(target_arch = "aarch64")]
+const PROT_BTI: PageFlags = 0x10;
+
+/// The address range at the start of a `/proc/self/maps` or `smaps` mapping line.
+fn parse_range(line: &[u8]) -> Option<(usize, usize)> {
+    let range = line.split(|&byte| byte == b' ').next()?;
+    // The address range is always ASCII; only the path field may not be UTF-8.
+    let (start, end) = std::str::from_utf8(range).ok()?.split_once('-')?;
+    Some((
+        usize::from_str_radix(start, 16).ok()?,
+        usize::from_str_radix(end, 16).ok()?,
+    ))
+}
+
 /// Query the current protection of each page in `pages` (ascending page addresses)
 /// from `/proc/self/maps`, so a JIT page's actual R|W|X (or any other combination)
-/// can be restored instead of an assumed R|X.
+/// can be restored instead of an assumed R|X. On aarch64 this includes `PROT_BTI`.
 ///
 /// Reads line by line and stops at the mapping holding the last page, so a process
 /// with a huge map doesn't pay for the whole file on every patch. Lines are read as
@@ -43,21 +59,10 @@ fn query_protection(pages: &[usize]) -> Result<Vec<PageFlags>> {
             ));
         }
 
-        let mut fields = line.splitn(3, |&byte| byte == b' ');
-        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
+        let Some((start, end)) = parse_range(&line) else {
             continue;
         };
-        // The address range is always ASCII; only the path field may not be UTF-8.
-        let Ok(range) = std::str::from_utf8(range) else {
-            continue;
-        };
-        let Some((start, end)) = range.split_once('-') else {
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (
-            usize::from_str_radix(start, 16),
-            usize::from_str_radix(end, 16),
-        ) else {
+        let Some(perms) = line.split(|&byte| byte == b' ').nth(1) else {
             continue;
         };
 
@@ -86,7 +91,63 @@ fn query_protection(pages: &[usize]) -> Result<Vec<PageFlags>> {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    for (flags, guarded) in flags.iter_mut().zip(query_bti(pages)?) {
+        if guarded {
+            *flags |= PROT_BTI;
+        }
+    }
+
     Ok(flags)
+}
+
+/// Whether each page in `pages` (ascending page addresses) is BTI-guarded.
+/// `/proc/self/maps` doesn't show the guard; `/proc/self/smaps` shows it as `bt`
+/// in the `VmFlags` line that ends each mapping's entry.
+#[cfg(target_arch = "aarch64")]
+fn query_bti(pages: &[usize]) -> Result<Vec<bool>> {
+    let smaps = File::open("/proc/self/smaps")
+        .map_err(|e| HookError::os_from("open /proc/self/smaps", e))?;
+    parse_bti(BufReader::new(smaps), pages)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn parse_bti(mut smaps: impl BufRead, pages: &[usize]) -> Result<Vec<bool>> {
+    let mut line = Vec::new();
+    let mut guarded = Vec::with_capacity(pages.len());
+    // The range of the mapping whose fields are being read.
+    let mut mapping = None;
+
+    while guarded.len() < pages.len() {
+        line.clear();
+        let read = smaps
+            .read_until(b'\n', &mut line)
+            .map_err(|e| HookError::os_from("read /proc/self/smaps", e))?;
+        if read == 0 {
+            return Err(HookError::Internal(
+                "address not found in any /proc/self/smaps mapping",
+            ));
+        }
+
+        if let Some(vm_flags) = line.strip_prefix(b"VmFlags:") {
+            let Some((start, end)) = mapping else {
+                continue;
+            };
+            let bt = vm_flags
+                .split(|byte| byte.is_ascii_whitespace())
+                .any(|flag| flag == b"bt");
+            while let Some(&page) = pages.get(guarded.len())
+                && start <= page
+                && page < end
+            {
+                guarded.push(bt);
+            }
+        } else if let Some(range) = parse_range(&line) {
+            mapping = Some(range);
+        }
+    }
+
+    Ok(guarded)
 }
 
 /// Make the page(s) covering `[address, address + len)` writable.
@@ -104,22 +165,19 @@ pub unsafe fn make_writable(address: *mut u8, len: usize) -> Result<Vec<(usize, 
         .zip(query_protection(&pages)?)
         .collect();
 
-    // `pages` is never empty: page_starts rejects a zero-length range.
-    let ret = unsafe {
-        libc::mprotect(
-            pages[0] as *mut libc::c_void,
-            pages.len() * page_len,
-            PROT_READ | PROT_WRITE | PROT_EXEC,
-        )
-    };
-    if ret != 0 {
-        // mprotect works through the range one mapping at a time, so it may have
-        // changed earlier pages before failing. Capture errno before rolling back.
-        let err = HookError::os("mprotect (make writable)");
-        if let Err(e) = unsafe { restore_permissions(&original) } {
-            log::error!("make_writable: failed to roll back already-changed pages: {e:?}");
+    // One page at a time, because each keeps any flag other than R/W/X it had
+    // (PROT_BTI), and pages may differ in it.
+    for &(page, flags) in &original {
+        let writable = flags | PROT_READ | PROT_WRITE | PROT_EXEC;
+        let ret = unsafe { libc::mprotect(page as *mut libc::c_void, page_len, writable) };
+        if ret != 0 {
+            // Earlier pages may already be changed. Capture errno before rolling back.
+            let err = HookError::os("mprotect (make writable)");
+            if let Err(e) = unsafe { restore_permissions(&original) } {
+                log::error!("make_writable: failed to roll back already-changed pages: {e:?}");
+            }
+            return Err(err);
         }
-        return Err(err);
     }
 
     Ok(original)
@@ -379,6 +437,44 @@ mod tests {
         assert_eq!(restored, [PROT_READ | PROT_EXEC; 2]);
 
         unsafe { libc::munmap(first.cast(), 2 * page_len) };
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    const SMAPS: &[u8] = b"\
+1000-3000 r-xp 00000000 b3:02 2575                       /usr/lib/libc.so.6
+Size:                  8 kB
+VmFlags: rd ex mr mw me bt
+3000-4000 r-xp 00002000 b3:02 2575                       /usr/lib/libc.so.6
+Size:                  4 kB
+VmFlags: rd ex mr mw me
+";
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn parse_bti_reads_the_bt_vm_flag() {
+        let guarded = parse_bti(SMAPS, &[0x1000, 0x2000, 0x3000]).expect("parse");
+        assert_eq!(guarded, [true, true, false]);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn parse_bti_reports_an_unmapped_page() {
+        let result = parse_bti(SMAPS, &[0x4000]);
+        assert!(
+            matches!(result, Err(HookError::Internal(_))),
+            "expected Internal, got {result:?}"
+        );
+    }
+
+    /// Covers reading the real smaps file. Only BTI-built code on a BTI CPU is
+    /// guarded, so a fresh anonymous page never is.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn query_bti_reports_an_unguarded_page() {
+        let page_len = page_size().expect("page_size");
+        let page = map_two_rx_pages(page_len);
+        assert_eq!(query_bti(&[page as usize]).expect("query"), [false]);
+        unsafe { libc::munmap(page.cast(), 2 * page_len) };
     }
 
     #[test]
