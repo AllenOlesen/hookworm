@@ -91,8 +91,9 @@
 //!   operands and relative jumps or calls (including a conditional early-return
 //!   jump) in the overwritten bytes are rejected, not relocated. Classic
 //!   `push rbp; mov rbp, rsp; sub rsp, N` prologues have none. On aarch64 the
-//!   same goes for `adr`/`adrp`, literal loads and every PC-relative branch, and
-//!   for instructions that write X16, which the trampoline uses to jump back.
+//!   same goes for `adr`/`adrp`, literal loads and every PC-relative branch
+//!   (except a `b` that stays within the overwritten bytes), and for
+//!   instructions that write X16, which the trampoline uses to jump back.
 //! - **No pointer authentication on aarch64 yet.** Hooking a function that
 //!   starts with `paciasp`/`pacibsp` fails with
 //!   [`hook::HookError::PointerAuthentication`] on CPUs that implement it
@@ -111,7 +112,8 @@
 //! crate's own [`hook::HookError`] enum. `HookError` is matchable, so callers
 //! can distinguish a structurally un-hookable target
 //! ([`hook::HookError::PrologueTooShort`], [`hook::HookError::TargetTooShort`],
-//! [`hook::HookError::NotRelocatable`]) from a transient OS failure
+//! [`hook::HookError::NotRelocatable`], [`hook::HookError::ScratchRegisterInUse`],
+//! [`hook::HookError::PointerAuthentication`]) from a transient OS failure
 //! ([`hook::HookError::Os`], which carries the
 //! underlying [`std::io::Error`]) or a lookup miss
 //! ([`hook::HookError::SymbolNotFound`]).

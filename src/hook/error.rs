@@ -2,9 +2,9 @@
 //!
 //! [`HookError`] is a flat, matchable enum: consumers can distinguish a
 //! structurally un-hookable target ([`HookError::PrologueTooShort`],
-//! [`HookError::TargetTooShort`], [`HookError::NotRelocatable`]) from a
-//! transient OS failure
-//! ([`HookError::Os`]) or a lookup miss ([`HookError::SymbolNotFound`]) and
+//! [`HookError::TargetTooShort`], [`HookError::NotRelocatable`],
+//! [`HookError::ScratchRegisterInUse`], [`HookError::PointerAuthentication`])
+//! from a transient OS failure ([`HookError::Os`]) or a lookup miss ([`HookError::SymbolNotFound`]) and
 //! react accordingly. Addresses are carried as `usize` (not raw pointers) so the
 //! error stays `Send + Sync + 'static`, and no `zydis` types appear in any
 //! variant, keeping the decoder out of the public API.
@@ -79,10 +79,15 @@ pub enum HookError {
         needed: usize,
     },
 
-    /// A displaced prologue instruction has a relative operand (a relative jump or
-    /// call, including conditional jumps, or a RIP-relative memory operand), and
-    /// such instructions aren't relocated into the trampoline.
-    #[error("instruction '{0}' has a location relative operand and cannot be relocated")]
+    /// A displaced prologue instruction has a PC-relative operand, and such
+    /// instructions aren't relocated into the trampoline: a relative jump or call
+    /// (including conditional jumps) or a RIP-relative memory operand on x86_64;
+    /// `adr`/`adrp`, a literal load, or a branch leaving the overwritten bytes on
+    /// AArch64.
+    #[error(
+        "instruction '{0}' has a PC-relative operand (branch, literal load, or \
+         RIP/PC-relative address) and cannot be relocated"
+    )]
     NotRelocatable(String),
 
     /// A displaced prologue instruction writes the scratch register that the

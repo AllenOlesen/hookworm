@@ -13,8 +13,10 @@ use hookworm::hook::InlineHook;
 /// is logged to stderr).
 ///
 /// # Safety
-/// `target` must be a valid function entry point with a prologue of at least
-/// ~14 bytes of non-terminating instructions, and `detour` a function whose
+/// `target` must be a valid function entry point with a prologue at least as
+/// long as the jump stub (14 bytes on x86_64, 20 on aarch64, or 24 if it starts
+/// with a BTI or PAC instruction) in non-terminating instructions, and `detour`
+/// a function whose
 /// calling convention matches the target's.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hookworm_install_at(

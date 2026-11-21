@@ -382,8 +382,9 @@ similar) will reject the target patch and no hook can be installed.
   conditional early-return jump). They're rejected, not relocated. Classic
   `push rbp; mov rbp, rsp; sub rsp, N` prologues have none. On aarch64 that
   covers `adr`/`adrp`, literal loads (`ldr x0, label`) and every PC-relative
-  branch, and the overwritten instructions also may not write X16, which the
-  trampoline uses to jump back.
+  branch except a `b` that stays within the overwritten bytes, and the
+  overwritten instructions also may not write X16, which the trampoline uses
+  to jump back.
 - aarch64: functions that start with `paciasp`/`pacibsp` (built with pointer
   authentication, e.g. `-mbranch-protection=standard`, common on Android) aren't
   supported yet. On CPUs with pointer authentication (ARMv8.3+) install fails

@@ -96,10 +96,11 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// *detour* does: it must match the target's calling convention, otherwise you get
 /// silent stack corruption rather than a crash.
 ///
-/// | Platform | Target ABI       | Detour declaration                    |
-/// | -------- | ---------------- | ------------------------------------- |
-/// | Linux    | System V x86_64  | `extern "C"`                          |
-/// | Windows  | Microsoft x64    | `extern "system"` (preferred) or `extern "C"` |
+/// | Platform | Target ABI        | Detour declaration                            |
+/// | -------- | ----------------- | --------------------------------------------- |
+/// | Linux    | System V x86_64   | `extern "C"`                                  |
+/// | Linux    | AAPCS64 (aarch64) | `extern "C"`                                  |
+/// | Windows  | Microsoft x64     | `extern "system"` (preferred) or `extern "C"` |
 ///
 /// System V (Linux) passes the first six integer args in `RDI, RSI, RDX, RCX, R8, R9`.
 /// Microsoft x64 (Windows) uses `RCX, RDX, R8, R9` plus a 32-byte shadow space. On
