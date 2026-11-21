@@ -215,6 +215,11 @@ pub enum CodeRangeError {
     /// architecture's jump stub can encode: the low 48 bits on AArch64.
     #[error("address is outside the range the jump stub can encode")]
     BeyondJumpRange,
+
+    /// The target isn't aligned to the architecture's instruction size (4 bytes
+    /// on AArch64), so it can't be the start of an instruction.
+    #[error("code pointer is not aligned to an instruction boundary")]
+    Misaligned,
 }
 
 impl HookError {

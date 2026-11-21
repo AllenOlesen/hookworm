@@ -305,6 +305,12 @@ pub fn prepare_inline_hook(
     check_jump_range(detour_address)?;
 
     validate_code_ptr(target_address, INSTR_LEN)?;
+    if !(target_address as usize).is_multiple_of(INSTR_LEN) {
+        return Err(HookError::InvalidCodeRange {
+            address: target_address as usize,
+            kind: CodeRangeError::Misaligned,
+        });
+    }
     let first = read_word(unsafe { &*target_address.cast::<[u8; INSTR_LEN]>() });
     if signs_lr(first, unsafe { libc::getauxval(libc::AT_HWCAP) } as u64) {
         return Err(HookError::PointerAuthentication {
@@ -537,6 +543,20 @@ mod tests {
             )
         }
         .expect("free");
+    }
+
+    #[test]
+    fn misaligned_target_rejected() {
+        let target = 0xd503201fu32.to_le_bytes().repeat(8); // nops
+        let result =
+            prepare_inline_hook(target.as_ptr().wrapping_add(2), 0x1000 as *const u8, None);
+        assert!(matches!(
+            result,
+            Err(HookError::InvalidCodeRange {
+                kind: CodeRangeError::Misaligned,
+                ..
+            })
+        ));
     }
 
     fn jmp_words(addr: u64) -> Vec<u32> {
