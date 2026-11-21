@@ -7,7 +7,8 @@ AArch64, and the choices that follow from it.
 
 Done:
 
-- The patch is `movz`/`movk`/`movk x16` + `br x16` (16 bytes).
+- The patch is `movz`/`movk`/`movk x16` + `br x16`, then a `bti j` landing pad
+  for the resume jump (20 bytes).
 - A `bti c`, `bti jc`, `paciasp` or `pacibsp` at the start of the target is left
   in place, and the patch starts after it (`patch_offset`).
 - The trampoline starts with a copy of every overwritten byte, including the kept
@@ -16,7 +17,6 @@ Done:
 
 Not done yet:
 
-- The `bti j` landing pad for the resume jump (below).
 - Removing the signature from LR before entering the hook, so PAC targets crash
   on CPUs with PAC.
 - The FEAT_PAuth_LR instructions.

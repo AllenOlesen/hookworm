@@ -259,7 +259,7 @@ impl InlineHook {
     /// # Safety
     /// `target` must point to a valid function entry point. The target's prologue must
     /// have enough non-terminating instructions to fit the absolute jump stub (14 bytes
-    /// on x86_64, 16 on aarch64). Without a `target_len`, the engine refuses to install
+    /// on x86_64, 20 on aarch64). Without a `target_len`, the engine refuses to install
     /// if it detects a `ret` / unconditional `jmp` / `ud2` before reaching that
     /// threshold, but cannot catch a function that ends without a terminator in the
     /// overwritten bytes — supplying `target_len` closes that gap. A function actually

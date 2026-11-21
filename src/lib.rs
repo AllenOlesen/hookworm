@@ -1,7 +1,7 @@
 //! Runtime inline function hooking for x86_64 Linux and Windows, and aarch64 Linux.
 //!
 //! `hookworm` patches a function's prologue with an absolute jump (14 bytes on
-//! x86_64, 16 on aarch64) that redirects execution to a detour of your choosing.
+//! x86_64, 20 on aarch64) that redirects execution to a detour of your choosing.
 //! The target's displaced instructions are copied to a trampoline you can call
 //! to invoke the original behavior, so detours can observe-and-forward as well
 //! as replace.

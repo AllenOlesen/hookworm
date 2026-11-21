@@ -6,9 +6,10 @@ use std::arch::asm;
 use std::slice;
 
 const INSTR_LEN: usize = 4;
-/// Length of the patch [`generate_abs_jmp`] produces, and so the minimum
-/// `overwrite_size` of any hook.
+/// Length of the jump [`generate_abs_jmp`] produces. The patch is one
+/// instruction longer: it ends with the `bti j` the trampoline jumps back to.
 pub const JMP_LEN: usize = 4 * INSTR_LEN;
+const PATCH_LEN: usize = JMP_LEN + INSTR_LEN;
 
 pub struct HookPrepareResult {
     pub trampoline_address: *const u8,
@@ -90,6 +91,7 @@ const fn hint(imm7: u32) -> u32 {
 const PACIASP: u32 = hint(25);
 const PACIBSP: u32 = hint(27);
 const BTI_C: u32 = hint(34);
+const BTI_J: u32 = hint(36);
 const BTI_JC: u32 = hint(38);
 
 /// Entry instructions that must stay at the function's start: BTI landing pads
@@ -284,7 +286,7 @@ pub fn prepare_inline_hook(
     } else {
         0
     };
-    let needed = start + JMP_LEN;
+    let needed = start + PATCH_LEN;
 
     if let Some(len) = target_len
         && len < needed
@@ -303,9 +305,11 @@ pub fn prepare_inline_hook(
     check_relocatable(target_address, start, &words)?;
 
     // The trampoline starts with the original bytes verbatim (uninstall restores
-    // them from here), then jumps back to the first instruction after them.
+    // them from here), then jumps back to the patch's `bti j`, which falls through
+    // to the first instruction after the patch. The jump back lands mid-function,
+    // so on a BTI-guarded page it must land on a `bti`.
     // validate_code_ptr above already rejected target + needed overflowing.
-    let return_address = (target_address as usize + needed) as *const u8;
+    let return_address = (target_address as usize + needed - INSTR_LEN) as *const u8;
     let mut trampoline = patched.to_vec();
     trampoline.extend(generate_abs_jmp(return_address));
 
@@ -314,12 +318,16 @@ pub fn prepare_inline_hook(
 
     log::debug!("trampoline placed @ {trampoline_address:p} (overwrite_size={needed})");
 
+    let mut hook_bytes = generate_abs_jmp(detour_address);
+    // enable()/disable() later rewrite only the jump; the `bti j` stays.
+    hook_bytes.extend(BTI_J.to_le_bytes());
+
     Ok(HookPrepareResult {
         trampoline_address,
         patch_offset: start,
         overwrite_size: needed,
         trampoline_size: trampoline.len(),
-        hook_bytes: generate_abs_jmp(detour_address),
+        hook_bytes,
     })
 }
 
@@ -334,6 +342,7 @@ mod tests {
         assert_eq!(PACIASP, 0xd503233f);
         assert_eq!(PACIBSP, 0xd503237f);
         assert_eq!(BTI_C, 0xd503245f);
+        assert_eq!(BTI_J, 0xd503249f);
         assert_eq!(BTI_JC, 0xd50324df);
     }
 
@@ -439,6 +448,31 @@ mod tests {
                 "{words:#010x?}"
             );
         }
+    }
+
+    #[test]
+    fn patch_ends_with_the_landing_pad_the_trampoline_returns_to() {
+        let target = 0xd503201fu32.to_le_bytes().repeat(8); // nops
+        let detour = 0x1234_5678 as *const u8;
+        let prepared = prepare_inline_hook(target.as_ptr(), detour, None).expect("prepare");
+
+        assert_eq!(prepared.overwrite_size, PATCH_LEN);
+        assert_eq!(prepared.hook_bytes[..JMP_LEN], generate_abs_jmp(detour));
+        assert_eq!(prepared.hook_bytes[JMP_LEN..], BTI_J.to_le_bytes());
+        let trampoline =
+            unsafe { slice::from_raw_parts(prepared.trampoline_address, prepared.trampoline_size) };
+        assert_eq!(
+            trampoline[PATCH_LEN..],
+            generate_abs_jmp(target.as_ptr().wrapping_add(JMP_LEN))
+        );
+
+        unsafe {
+            os::free_executable(
+                prepared.trampoline_address.cast_mut(),
+                prepared.trampoline_size,
+            )
+        }
+        .expect("free");
     }
 
     fn jmp_words(addr: u64) -> Vec<u32> {

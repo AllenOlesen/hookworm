@@ -373,7 +373,7 @@ similar) will reject the target patch and no hook can be installed.
 ### Target function requirements
 
 - Entry point must have enough non-terminating instructions to hold the jump
-  stub: 14 bytes on x86_64, 16 on aarch64 (20 if the function starts with a
+  stub: 14 bytes on x86_64, 20 on aarch64 (24 if the function starts with a
   BTI or PAC instruction, which is left in place). Very small leaf functions
   (e.g. `mov eax, X; ret` in 5 bytes) will be rejected at install time with a
   clear error.
