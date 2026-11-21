@@ -94,8 +94,9 @@
 //!   same goes for `adr`/`adrp`, literal loads and every PC-relative branch, and
 //!   for instructions that write X16, which the trampoline uses to jump back.
 //! - **No pointer authentication on aarch64 yet.** Hooking a function that
-//!   starts with `paciasp`/`pacibsp` crashes when the detour returns, on CPUs
-//!   that implement it (ARMv8.3+, e.g. recent Android phones).
+//!   starts with `paciasp`/`pacibsp` fails with
+//!   [`hook::HookError::PointerAuthentication`] on CPUs that implement it
+//!   (ARMv8.3+, e.g. recent Android phones).
 //! - **No jumps back into the prologue.** If code later in the target branches
 //!   back past the entry point into the overwritten bytes (a loop whose head
 //!   sits in the overwritten bytes, say), it lands mid-jump once hooked. This isn't

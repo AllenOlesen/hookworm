@@ -91,6 +91,16 @@ pub enum HookError {
     #[error("instruction '{0}' writes the scratch register the trampoline's jump back uses")]
     ScratchRegisterInUse(String),
 
+    /// The target signs its return address with pointer authentication (AArch64
+    /// `paciasp`/`pacibsp` on a CPU that implements it). The detour would be
+    /// entered with the signed address and crash when it returns, so hooking such
+    /// targets isn't supported yet.
+    #[error("target at {address:#x} uses pointer authentication, which hooks don't support yet")]
+    PointerAuthentication {
+        /// The target function's entry point.
+        address: usize,
+    },
+
     /// An instruction could not be decoded while reading the target's prologue —
     /// the bytes at `address` are not valid x86-64, or the target isn't a real
     /// function entry point.

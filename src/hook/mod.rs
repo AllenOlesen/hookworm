@@ -152,9 +152,10 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// ## Pointer authentication (aarch64)
 ///
 /// A target that starts with `paciasp`/`pacibsp` keeps that instruction in place, so
-/// the detour is entered with a signed return address in LR. Its `ret` then jumps
-/// to an invalid address and crashes, on CPUs that implement pointer authentication
-/// (ARMv8.3+). On CPUs without it those instructions are NOPs and hooks work.
+/// the detour would be entered with a signed return address in LR, and its `ret`
+/// would jump to an invalid address. On CPUs that implement pointer authentication
+/// (ARMv8.3+), installing such a hook fails with [`HookError::PointerAuthentication`].
+/// On CPUs without it those instructions are NOPs and hooks work.
 ///
 /// ## Jumps back into the prologue
 ///

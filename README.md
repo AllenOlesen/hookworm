@@ -386,8 +386,9 @@ similar) will reject the target patch and no hook can be installed.
   trampoline uses to jump back.
 - aarch64: functions that start with `paciasp`/`pacibsp` (built with pointer
   authentication, e.g. `-mbranch-protection=standard`, common on Android) aren't
-  supported yet. The hook installs, but on CPUs with pointer authentication
-  (ARMv8.3+) it crashes when the detour returns.
+  supported yet. On CPUs with pointer authentication (ARMv8.3+) install fails
+  with `HookError::PointerAuthentication`; on older CPUs those instructions do
+  nothing and the hook works.
 - No code later in the function may jump back into the overwritten bytes, past
   the entry point (a loop whose head sits there, for example). Once hooked, that jump lands in
   the middle of the jump stub. This isn't detected at install time.

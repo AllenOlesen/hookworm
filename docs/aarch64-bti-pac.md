@@ -17,8 +17,8 @@ Done:
 
 Not done yet:
 
-- Removing the signature from LR before entering the hook, so PAC targets crash
-  on CPUs with PAC.
+- Removing the signature from LR before entering the hook, so hooking a PAC
+  target fails with `HookError::PointerAuthentication` on CPUs with PAC.
 - The FEAT_PAuth_LR instructions.
 
 ## The pieces

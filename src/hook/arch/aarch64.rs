@@ -94,6 +94,16 @@ const BTI_C: u32 = hint(34);
 const BTI_J: u32 = hint(36);
 const BTI_JC: u32 = hint(38);
 
+/// AT_HWCAP bit for address authentication (`asm/hwcap.h`).
+const HWCAP_PACA: u64 = 1 << 30;
+
+/// Whether the detour would be entered with a signed LR, which its `ret` can't
+/// use: a kept `paciasp`/`pacibsp` signs LR on a CPU that authenticates pointers
+/// (per `hwcap`), and is a NOP otherwise.
+const fn signs_lr(first: u32, hwcap: u64) -> bool {
+    matches!(first, PACIASP | PACIBSP) && hwcap & HWCAP_PACA != 0
+}
+
 /// Entry instructions that must stay at the function's start: BTI landing pads
 /// (indirect callers must land on them; `paciasp`/`pacibsp` count as `bti c`).
 const fn must_stay_in_place(word: u32) -> bool {
@@ -281,6 +291,11 @@ pub fn prepare_inline_hook(
 
     validate_code_ptr(target_address, INSTR_LEN)?;
     let first = read_word(unsafe { &*target_address.cast::<[u8; INSTR_LEN]>() });
+    if signs_lr(first, unsafe { libc::getauxval(libc::AT_HWCAP) } as u64) {
+        return Err(HookError::PointerAuthentication {
+            address: target_address as usize,
+        });
+    }
     let start = if must_stay_in_place(first) {
         INSTR_LEN
     } else {
@@ -344,6 +359,15 @@ mod tests {
         assert_eq!(BTI_C, 0xd503245f);
         assert_eq!(BTI_J, 0xd503249f);
         assert_eq!(BTI_JC, 0xd50324df);
+    }
+
+    #[test]
+    fn signed_lr_only_with_pac_hardware() {
+        for word in [PACIASP, PACIBSP] {
+            assert!(signs_lr(word, HWCAP_PACA), "{word:#010x}");
+            assert!(!signs_lr(word, 0), "{word:#010x}");
+        }
+        assert!(!signs_lr(BTI_C, HWCAP_PACA));
     }
 
     #[test]
