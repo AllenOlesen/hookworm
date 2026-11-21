@@ -146,12 +146,24 @@ fn is_local_branch(word: u32, offset: usize, end: usize) -> bool {
     (0..=end as isize).contains(&destination)
 }
 
-/// `br`, `ret`, `eret` and their PAC forms: execution doesn't continue to the
-/// next instruction. These are the "unconditional branch (register)" class
-/// with bit 21 clear; bit 21 set is the linking `blr` forms, which do return
-/// to the next instruction and so still work from the trampoline.
-const fn is_flow_terminator(word: u32) -> bool {
-    word & 0xFE20_0000 == 0xD600_0000
+/// Instructions after which execution doesn't continue to the next one, as
+/// (mask, value, name). `br`, `ret`, `eret` and their PAC forms are the
+/// "unconditional branch (register)" class with bit 21 clear; bit 21 set is the
+/// linking `blr` forms, which do return to the next instruction and so still
+/// work from the trampoline. The traps can end a function, like `ud2` on x86.
+#[rustfmt::skip]
+const FLOW_TERMINATORS: [(u32, u32, &str); 4] = [
+    (0xFE20_0000, 0xD600_0000, "br/ret/eret"),
+    (0xFFE0_001F, 0xD420_0000, "brk"),
+    (0xFFE0_001F, 0xD440_0000, "hlt"),
+    (0xFFFF_0000, 0x0000_0000, "udf"),
+];
+
+fn flow_terminator_name(word: u32) -> Option<&'static str> {
+    FLOW_TERMINATORS
+        .iter()
+        .find(|&&(mask, value, _)| word & mask == value)
+        .map(|&(_, _, name)| name)
 }
 
 /// Whether `word` may write X16, which the trampoline's jump back overwrites in
@@ -190,10 +202,12 @@ fn check_relocatable(target_address: *const u8, start: usize, words: &[u32]) -> 
         // A terminator before the last overwritten instruction means the
         // function ends inside the patch, and the patch would overwrite
         // whatever comes after it.
-        if is_flow_terminator(word) && i + 1 < words.len() {
+        if let Some(mnemonic) = flow_terminator_name(word)
+            && i + 1 < words.len()
+        {
             return Err(HookError::PrologueTooShort {
                 address: target_address as usize,
-                mnemonic: "br/ret/eret".to_string(),
+                mnemonic: mnemonic.to_string(),
                 covered: start + (i + 1) * INSTR_LEN,
                 needed: start + words.len() * INSTR_LEN,
             });
@@ -426,13 +440,25 @@ mod tests {
 
     #[test]
     fn flow_terminators() {
-        // br x0, ret, retaa, braa x1, x2, eret
-        for word in [0xd61f0000, 0xd65f03c0, 0xd65f0bff, 0xd71f0822, 0xd69f03e0] {
-            assert!(is_flow_terminator(word), "{word:#010x}");
+        let cases = [
+            (0xd61f0000, "br/ret/eret"), // br x0
+            (0xd65f03c0, "br/ret/eret"), // ret
+            (0xd65f0bff, "br/ret/eret"), // retaa
+            (0xd71f0822, "br/ret/eret"), // braa x1, x2
+            (0xd69f03e0, "br/ret/eret"), // eret
+            (0xd4200000, "brk"),         // brk #0
+            (0xd4207d00, "brk"),         // brk #0x3e8
+            (0xd4400000, "hlt"),         // hlt #0
+            (0xd45e0000, "hlt"),         // hlt #0xf000
+            (0x00000000, "udf"),         // udf #0
+            (0x0000ffff, "udf"),         // udf #65535
+        ];
+        for (word, name) in cases {
+            assert_eq!(flow_terminator_name(word), Some(name), "{word:#010x}");
         }
-        // blr x8, blraa x1, x2, stp x29, x30, [sp, #-16]!
-        for word in [0xd63f0100, 0xd73f0822, 0xa9bf7bfd] {
-            assert!(!is_flow_terminator(word), "{word:#010x}");
+        // blr x8, blraa x1, x2, stp x29, x30, [sp, #-16]!, svc #0, dcps1
+        for word in [0xd63f0100, 0xd73f0822, 0xa9bf7bfd, 0xd4000001, 0xd4a00001] {
+            assert_eq!(flow_terminator_name(word), None, "{word:#010x}");
         }
     }
 
@@ -449,6 +475,11 @@ mod tests {
                 needed: 20,
                 ..
             })
+        ));
+        let brk = 0xd4207d00; // brk #0x3e8
+        assert!(matches!(
+            check_relocatable(target, 0, &[brk, nop, nop, nop, nop]),
+            Err(HookError::PrologueTooShort { mnemonic, covered: 4, .. }) if mnemonic == "brk"
         ));
     }
 

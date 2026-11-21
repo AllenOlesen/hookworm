@@ -251,9 +251,10 @@ impl InlineHook {
     /// `target_len`, if known, is the caller-supplied length of the target function
     /// in bytes. When it's shorter than the jump stub, the target is rejected
     /// with [`HookError::TargetTooShort`] before any prologue decoding, instead of
-    /// depending on the flow-terminator heuristic below — which only catches a `ret` /
-    /// unconditional `jmp` / `ud2` and misses a straight-line body that runs past the
-    /// target's end without one. `target_len` makes that rejection reliable; it doesn't
+    /// depending on the flow-terminator heuristic below — which only catches a
+    /// return, unconditional jump or trap (`ret` / `jmp` / `ud2` on x86_64, `ret` /
+    /// `br` / `brk` / `udf` / `hlt` on aarch64) and misses a straight-line body that
+    /// runs past the target's end without one. `target_len` makes that rejection reliable; it doesn't
     /// make a genuinely short function hookable. Pass `None` to rely on the heuristic
     /// alone.
     ///
@@ -261,8 +262,7 @@ impl InlineHook {
     /// `target` must point to a valid function entry point. The target's prologue must
     /// have enough non-terminating instructions to fit the absolute jump stub (14 bytes
     /// on x86_64, 20 on aarch64). Without a `target_len`, the engine refuses to install
-    /// if it detects a `ret` / unconditional `jmp` / `ud2` before reaching that
-    /// threshold, but cannot catch a function that ends without a terminator in the
+    /// if it detects one of those terminators before reaching that threshold, but cannot catch a function that ends without a terminator in the
     /// overwritten bytes — supplying `target_len` closes that gap. A function actually
     /// shorter than the stub still
     /// can't be inline-hooked; use a different technique (GOT/IAT, trampoline at a
