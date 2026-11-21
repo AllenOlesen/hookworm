@@ -73,7 +73,7 @@
 //! | x86_64       | Linux   | Supported   |
 //! | x86_64       | Windows | Supported   |
 //! | aarch64      | Linux   | Supported, except pointer authentication (see below) |
-//! | aarch64      | Windows | Untested    |
+//! | aarch64      | Windows | Unsupported |
 //! | Other        | Other   | Unsupported |
 //!
 //! ## Constraints
