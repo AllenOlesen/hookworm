@@ -119,6 +119,21 @@ fn pc_relative_name(word: u32) -> Option<&'static str> {
         .map(|&(_, _, name)| name)
 }
 
+/// Whether `word` is a `b` whose destination is within `[0, end]`, where `offset`
+/// and `end` are offsets from the target's start. The trampoline holds the
+/// overwritten bytes at the same offsets, followed by the jump back at `end`, so
+/// such a branch still works when copied there unchanged. Unoptimized code puts a
+/// `b` to the next instruction at many basic-block boundaries.
+fn is_local_branch(word: u32, offset: usize, end: usize) -> bool {
+    if word & 0xFC00_0000 != 0x1400_0000 {
+        return false;
+    }
+    // imm26, sign-extended, counts instructions.
+    let imm26 = ((word << 6) as i32 >> 6) as isize;
+    let destination = offset as isize + imm26 * INSTR_LEN as isize;
+    (0..=end as isize).contains(&destination)
+}
+
 /// `br`, `ret`, `eret` and their PAC forms: execution doesn't continue to the
 /// next instruction. These are the "unconditional branch (register)" class
 /// with bit 21 clear; bit 21 set is the linking `blr` forms, which do return
@@ -150,8 +165,11 @@ fn writes_x16(word: u32) -> bool {
 /// Rejects the instructions the patch would overwrite if they can't be moved
 /// into the trampoline yet. `start` is the patch's offset from `target_address`.
 fn check_relocatable(target_address: *const u8, start: usize, words: &[u32]) -> Result<()> {
+    let end = start + words.len() * INSTR_LEN;
     for (i, &word) in words.iter().enumerate() {
-        if let Some(name) = pc_relative_name(word) {
+        if let Some(name) = pc_relative_name(word)
+            && !is_local_branch(word, start + i * INSTR_LEN, end)
+        {
             return Err(HookError::NotRelocatable(format!("{name} ({word:#010x})")));
         }
         if writes_x16(word) {
@@ -391,6 +409,36 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn local_branches_are_relocatable() {
+        let target = 0x1000 as *const u8;
+        let nop = 0xd503201f;
+        let b_next = 0x14000001; // b .+4
+        let b_skip = 0x14000002; // b .+8
+        let b_back = 0x17ffffff; // b .-4
+        let bl_next = 0x94000001; // bl .+4
+
+        assert!(check_relocatable(target, 0, &[nop, nop, nop, b_next]).is_ok());
+        // To the end of the overwritten range, where the trampoline jumps back.
+        assert!(check_relocatable(target, 0, &[nop, nop, b_skip, nop]).is_ok());
+        // Back to a kept instruction, which the trampoline also holds.
+        assert!(check_relocatable(target, 4, &[b_back, nop, nop, nop]).is_ok());
+
+        for words in [
+            [nop, nop, nop, b_skip],
+            [b_back, nop, nop, nop],
+            [nop, bl_next, nop, nop],
+        ] {
+            assert!(
+                matches!(
+                    check_relocatable(target, 0, &words),
+                    Err(HookError::NotRelocatable(_))
+                ),
+                "{words:#010x?}"
+            );
+        }
     }
 
     fn jmp_words(addr: u64) -> Vec<u32> {
