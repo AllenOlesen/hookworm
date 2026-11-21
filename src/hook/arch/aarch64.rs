@@ -325,10 +325,18 @@ pub fn prepare_inline_hook(
     // so on a BTI-guarded page it must land on a `bti`.
     // validate_code_ptr above already rejected target + needed overflowing.
     let return_address = (target_address as usize + needed - INSTR_LEN) as *const u8;
+    check_jump_range(return_address)?;
     let mut trampoline = patched.to_vec();
     trampoline.extend(generate_abs_jmp(return_address));
 
     let trampoline_address = os::alloc_executable(&trampoline)?;
+    // disable() jumps to the trampoline past the kept bytes.
+    if let Err(e) = check_jump_range(trampoline_address.wrapping_add(start)) {
+        if let Err(free) = unsafe { os::free_executable(trampoline_address, trampoline.len()) } {
+            log::error!("prepare_inline_hook: failed to free out-of-range trampoline: {free:?}");
+        }
+        return Err(e);
+    }
     unsafe { flush_icache(trampoline_address, trampoline.len()) };
 
     log::debug!("trampoline placed @ {trampoline_address:p} (overwrite_size={needed})");
