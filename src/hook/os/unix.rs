@@ -26,6 +26,16 @@ const PROT_BTI: PageFlags = 0x10;
 #[cfg(target_arch = "aarch64")]
 const HWCAP2_BTI: u64 = 1 << 17;
 
+/// An address no process can map: above the user address space on x86_64 (47
+/// bits) and on aarch64 (at most 52 bits). Tests use it to make OS calls fail
+/// without racing other tests' mappings.
+#[cfg(test)]
+pub const NEVER_MAPPED: usize = if cfg!(target_arch = "aarch64") {
+    1 << 52
+} else {
+    1 << 47
+};
+
 /// The address range at the start of a `/proc/self/maps` or `smaps` mapping line.
 fn parse_range(line: &[u8]) -> Option<(usize, usize)> {
     let range = line.split(|&byte| byte == b' ').next()?;
@@ -487,8 +497,7 @@ VmFlags: rd ex mr mw me
 
     #[test]
     fn query_protection_reports_an_unmapped_page() {
-        // Above the x86-64 canonical limit, so nothing can ever be mapped there.
-        let result = query_protection(&[0x0000_8000_0000_0000]);
+        let result = query_protection(&[NEVER_MAPPED]);
         assert!(
             matches!(result, Err(HookError::Internal(_))),
             "expected Internal, got {result:?}"
