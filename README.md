@@ -1,5 +1,7 @@
 # hookworm
 
+Note that this project is still in very early beta. There is a lot of work to be done before the API is stable or the feature are fully fleshed out.
+
 Runtime inline function hooking for x86_64 Linux and Windows.
 
 Patch any function's prologue to redirect execution to a detour of your
