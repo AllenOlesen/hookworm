@@ -2,8 +2,9 @@
 
 Runtime inline function hooking for x86_64 Linux and Windows, and aarch64
 Linux.
-Note that this project is still in very early beta. 
-There is a lot of work to be done before the API is stable or the feature
+
+Note that this project is still in **very early** beta. 
+There is a lot of work to be done before the API is stable or the features
 are fully fleshed out.
 
 Patch any function's prologue to redirect execution to a detour of your
