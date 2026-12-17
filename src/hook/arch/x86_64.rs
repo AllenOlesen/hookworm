@@ -70,6 +70,9 @@ unsafe fn decode_one_instruction(
 
 pub struct HookPrepareResult {
     pub trampoline_address: *const u8,
+    /// Where the jump is written, as an offset into the overwritten range.
+    /// Bytes before it stay in place (and are also copied to the trampoline).
+    pub patch_offset: usize,
     pub overwrite_size: usize,
     pub trampoline_size: usize,
     pub hook_bytes: Vec<u8>,
@@ -180,6 +183,13 @@ fn generate_trampoline(
     Ok((trampoline_ptr, offset, trampoline_size))
 }
 
+/// Make freshly written code visible to instruction fetch. A no-op: x86 keeps
+/// instruction fetch coherent with stores.
+///
+/// # Safety
+/// `[start, start + len)` must be mapped.
+pub unsafe fn flush_icache(_start: *const u8, _len: usize) {}
+
 pub fn generate_abs_jmp(destination_address: *const u8) -> Vec<u8> {
     let mut generated_asm = Vec::from(JMP_STUB);
     generated_asm.extend_from_slice(&(destination_address as usize).to_le_bytes());
@@ -210,6 +220,7 @@ pub fn prepare_inline_hook(
 
     Ok(HookPrepareResult {
         trampoline_address,
+        patch_offset: 0,
         overwrite_size,
         trampoline_size,
         hook_bytes,

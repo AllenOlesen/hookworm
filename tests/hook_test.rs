@@ -7,9 +7,9 @@ use hookworm::hook;
 // #[no_mangle] / -rdynamic is needed for the cross-platform tests.
 
 // `seed` (line!(), unique per call site) is routed through black_box so
-// release builds can't constant-fold the body down below the 14-byte JMP
-// stub, or identical-code-fold this target with the other targets this
-// macro defines — both of which defeated per-target hook isolation.
+// release builds can't constant-fold the body down below the jump stub, or
+// identical-code-fold this target with the other targets this macro
+// defines — both of which defeated per-target hook isolation.
 macro_rules! define_target {
     ($name:ident) => {
         #[inline(never)]
@@ -226,7 +226,7 @@ fn test_double_install_returns_error() {
 
 #[test]
 fn test_install_at_rejects_too_short_target_len() {
-    // A caller-supplied length shorter than the ~14-byte JMP stub is rejected
+    // A caller-supplied length shorter than the jump stub is rejected
     // up front, even though this target's real prologue would pass the
     // flow-terminator heuristic just fine.
     let result = unsafe {
@@ -237,13 +237,16 @@ fn test_install_at_rejects_too_short_target_len() {
             Some(4),
         )
     };
+    // x86_64: 6-byte JMP + 8-byte absolute address. aarch64: movz/movk/movk + br
+    // + bti j (this target has no BTI/PAC instruction at its start to skip over).
+    #[cfg(target_arch = "x86_64")]
+    let expected_needed = 14;
+    #[cfg(target_arch = "aarch64")]
+    let expected_needed = 20;
     match result.unwrap_err() {
         hook::HookError::TargetTooShort { len, needed, .. } => {
             assert_eq!(len, 4);
-            assert_eq!(
-                needed, 14,
-                "hook stub is 6-byte JMP + 8-byte absolute address"
-            );
+            assert_eq!(needed, expected_needed);
         }
         other => panic!("expected TargetTooShort, got {other:?}"),
     }
@@ -270,6 +273,69 @@ fn test_install_at_accepts_sufficient_target_len() {
     );
 
     hook.uninstall().expect("uninstall should succeed");
+}
+
+// A target that starts with a BTI landing pad, written in assembly because the
+// compiler only emits one under branch protection. `bti c` is a NOP on CPUs
+// without BTI, so this runs anywhere.
+#[cfg(target_arch = "aarch64")]
+std::arch::global_asm!(
+    ".text",
+    ".p2align 2",
+    ".globl hookworm_test_bti_target",
+    ".type hookworm_test_bti_target, %function",
+    "hookworm_test_bti_target:",
+    "bti c",
+    "mov x0, #30",
+    "add x0, x0, #1",
+    "add x0, x0, #2",
+    "add x0, x0, #3",
+    "ret",
+);
+
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" {
+    fn hookworm_test_bti_target() -> u64;
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn test_landing_pad_stays_in_place() {
+    const BTI_C: [u8; 4] = 0xd503245f_u32.to_le_bytes();
+    let target = hookworm_test_bti_target as *mut u8;
+    let call = || unsafe { hookworm_test_bti_target() };
+    let first_word = || unsafe { *target.cast::<[u8; 4]>() };
+
+    let mut hook = unsafe {
+        hook::InlineHook::install_at(
+            "hookworm_test_bti_target",
+            target,
+            test_destination as *const u8,
+            None,
+        )
+    }
+    .expect("failed to install hook");
+    assert_eq!(first_word(), BTI_C, "install overwrote the landing pad");
+    assert_eq!(call(), HOOKED_RESULT, "hook was not called");
+
+    hook.disable().expect("disable should succeed");
+    assert_eq!(first_word(), BTI_C, "disable overwrote the landing pad");
+    assert_eq!(
+        call(),
+        ORIGINAL_RESULT,
+        "disabled hook should run the original"
+    );
+
+    hook.enable().expect("enable should succeed");
+    assert_eq!(first_word(), BTI_C, "enable overwrote the landing pad");
+    assert_eq!(call(), HOOKED_RESULT, "re-enabled hook was not called");
+
+    hook.uninstall().expect("uninstall should succeed");
+    assert_eq!(
+        call(),
+        ORIGINAL_RESULT,
+        "uninstall should restore the original"
+    );
 }
 
 #[test]
@@ -771,7 +837,7 @@ fn test_resolve_symbol_interior_nul_returns_invalid_name() {
 // install_at_export routes through resolve_export_in (cross-module lookup)
 // then install_at (already well-covered). We test resolve_export_in directly
 // rather than installing on a specific system-library export — function sizes
-// vary across OS library versions and the ≥14-byte prologue requirement rejects
+// vary across OS library versions and the minimum prologue length rejects
 // some leaf functions (e.g. glibc 2.38's `abs` is 12 bytes). The install path is
 // already proven by the existing install_at tests; what these add is the
 // cross-module resolution, which we exercise explicitly on each OS.

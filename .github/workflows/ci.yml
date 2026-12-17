@@ -117,6 +117,36 @@ jobs:
       - name: C consumer harness
         run: ./capi/run.ps1
 
+  # The other Linux jobs never compile the aarch64 backend, so this one lints it
+  # and runs the debug and release tests on an Arm runner.
+  test-aarch64:
+    name: Test (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      - name: Example harness
+        run: cargo run --example harness
+
+      - name: C consumer harness
+        run: ./capi/run.sh
+
+      - name: Test (release)
+        run: cargo test --release
+
+      - name: Example harness (release)
+        run: cargo run --release --example harness
+
   msrv:
     name: MSRV (1.88)
     runs-on: ubuntu-latest

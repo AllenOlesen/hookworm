@@ -96,10 +96,11 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// *detour* does: it must match the target's calling convention, otherwise you get
 /// silent stack corruption rather than a crash.
 ///
-/// | Platform | Target ABI       | Detour declaration                    |
-/// | -------- | ---------------- | ------------------------------------- |
-/// | Linux    | System V x86_64  | `extern "C"`                          |
-/// | Windows  | Microsoft x64    | `extern "system"` (preferred) or `extern "C"` |
+/// | Platform | Target ABI        | Detour declaration                            |
+/// | -------- | ----------------- | --------------------------------------------- |
+/// | Linux    | System V x86_64   | `extern "C"`                                  |
+/// | Linux    | AAPCS64 (aarch64) | `extern "C"`                                  |
+/// | Windows  | Microsoft x64     | `extern "system"` (preferred) or `extern "C"` |
 ///
 /// System V (Linux) passes the first six integer args in `RDI, RSI, RDX, RCX, R8, R9`.
 /// Microsoft x64 (Windows) uses `RCX, RDX, R8, R9` plus a 32-byte shadow space. On
@@ -149,12 +150,20 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// this one. A target reached only through dynamic linking (a loaded DLL or shared
 /// object) isn't affected — there's no body for the compiler to see.
 ///
+/// ## Pointer authentication (aarch64)
+///
+/// A target that starts with `paciasp`/`pacibsp` keeps that instruction in place, so
+/// the detour would be entered with a signed return address in LR, and its `ret`
+/// would jump to an invalid address. On CPUs that implement pointer authentication
+/// (ARMv8.3+), installing such a hook fails with [`HookError::PointerAuthentication`].
+/// On CPUs without it those instructions are NOPs and hooks work.
+///
 /// ## Jumps back into the prologue
 ///
 /// Install checks only the instructions it displaces, not the rest of the target. If
 /// later code branches back to an address inside `[target + 1, target +
-/// overwrite_size)` — a loop whose head sits in the first ~14 bytes, for example —
-/// that branch lands in the middle of the JMP stub once the hook is installed, and
+/// overwrite_size)` — a loop whose head sits in the overwritten bytes, for example —
+/// that branch lands in the middle of the jump stub once the hook is installed, and
 /// runs garbage. `install` still succeeds.
 ///
 /// ## Threading
@@ -163,14 +172,17 @@ pub(crate) fn validate_code_ptr(ptr: *const u8, len: usize) -> Result<()> {
 /// This is intentional — hooking is fundamentally thread-hostile:
 ///
 /// - **Non-atomic patches.** `enable` / `disable` / `uninstall` rewrite the target's
-///   prologue via a ~14-byte `copy_nonoverlapping`. Another thread executing the
+///   prologue via a multi-byte `copy_nonoverlapping`. Another thread executing the
 ///   hooked function at the same instant may observe a half-written JMP and branch
 ///   to garbage. There is no cross-thread coordination in this library.
 /// - **No shared-state protection.** `uninstall` frees the trampoline mapping;
 ///   concurrent calls would race on the `munmap`.
 /// - **Target execution is global.** Even if you serialize access to the `InlineHook`
 ///   struct, the *target function* can still be running on any thread at the moment
-///   you patch it.
+///   you patch it. That includes threads blocked in a system call, or inside a
+///   function the target called, from within the patched bytes: they can wait there
+///   indefinitely and crash when they return into the patch, so a moment when the
+///   target seems idle isn't enough.
 ///
 /// ## Recommended usage
 ///
@@ -201,6 +213,9 @@ pub struct InlineHook {
     // installed state, or Drop/uninstall could release (or fail to release) a
     // reservation that isn't theirs.
     range_reserved: bool,
+    // The jump is written at target_address + patch_offset; bytes before it (e.g. an
+    // AArch64 BTI landing pad) are left in place.
+    patch_offset: usize,
     overwrite_size: usize,
     target_address: *mut u8,
     detour_address: *const u8,
@@ -235,21 +250,22 @@ impl InlineHook {
     /// See [`InlineHook`] for threading constraints — the returned handle is `!Send + !Sync`.
     ///
     /// `target_len`, if known, is the caller-supplied length of the target function
-    /// in bytes. When it's shorter than the ~14-byte JMP stub, the target is rejected
+    /// in bytes. When it's shorter than the jump stub, the target is rejected
     /// with [`HookError::TargetTooShort`] before any prologue decoding, instead of
-    /// depending on the flow-terminator heuristic below — which only catches a `ret` /
-    /// unconditional `jmp` / `ud2` and misses a straight-line body that runs past the
-    /// target's end without one. `target_len` makes that rejection reliable; it doesn't
+    /// depending on the flow-terminator heuristic below — which only catches a
+    /// return, unconditional jump or trap (`ret` / `jmp` / `ud2` on x86_64, `ret` /
+    /// `br` / `brk` / `udf` / `hlt` on aarch64) and misses a straight-line body that
+    /// runs past the target's end without one. `target_len` makes that rejection reliable; it doesn't
     /// make a genuinely short function hookable. Pass `None` to rely on the heuristic
     /// alone.
     ///
     /// # Safety
     /// `target` must point to a valid function entry point. The target's prologue must
-    /// have at least **~14 bytes** of non-terminating instructions to fit the absolute-JMP
-    /// stub. Without a `target_len`, the engine refuses to install if it detects a
-    /// `ret` / unconditional `jmp` / `ud2` before reaching that threshold, but cannot
-    /// catch a function that ends without a terminator in its first 14 bytes — supplying
-    /// `target_len` closes that gap. A function actually shorter than ~14 bytes still
+    /// have enough non-terminating instructions to fit the absolute jump stub (14 bytes
+    /// on x86_64, 20 on aarch64). Without a `target_len`, the engine refuses to install
+    /// if it detects one of those terminators before reaching that threshold, but cannot catch a function that ends without a terminator in the
+    /// overwritten bytes — supplying `target_len` closes that gap. A function actually
+    /// shorter than the stub still
     /// can't be inline-hooked; use a different technique (GOT/IAT, trampoline at a
     /// larger landing pad) instead.
     ///
@@ -292,6 +308,7 @@ impl InlineHook {
             detour_address: detour,
             trampoline_address: prepared.trampoline_address,
             trampoline_size: prepared.trampoline_size,
+            patch_offset: prepared.patch_offset,
             overwrite_size: prepared.overwrite_size,
         };
 
@@ -302,7 +319,10 @@ impl InlineHook {
         reserve_range(target as usize, prepared.overwrite_size)?;
         hook.range_reserved = true;
 
-        write_code(target, &prepared.hook_bytes)?;
+        write_code(
+            target.wrapping_add(prepared.patch_offset),
+            &prepared.hook_bytes,
+        )?;
 
         log::debug!("installed hook for '{name}' at {target:p} -> {detour:p}");
 
@@ -331,7 +351,7 @@ impl InlineHook {
     /// # Safety
     /// Same as [`Self::install_at`]: `detour` must have a calling convention
     /// compatible with the target. The resolved target must be a valid function
-    /// entry point with ~14 bytes of non-terminating prologue.
+    /// entry point with a non-terminating prologue at least as long as the jump stub.
     ///
     /// # Errors
     /// Returns `Err` if the module isn't loaded, the export isn't found, or
@@ -384,7 +404,7 @@ impl InlineHook {
 
     /// Re-route the target to the detour after a previous `disable`.
     ///
-    /// Performs a non-atomic ~14-byte write to the target prologue. See [`InlineHook`]'s
+    /// Performs a non-atomic multi-byte write to the target prologue. See [`InlineHook`]'s
     /// threading notes — this write races with any thread currently executing the target.
     pub fn enable(&mut self) -> Result<()> {
         if !self.installed {
@@ -396,14 +416,14 @@ impl InlineHook {
             return Err(HookError::InvalidState("hook is already enabled"));
         }
         let patch = arch::generate_abs_jmp(self.detour_address);
-        write_code(self.target_address, &patch)?;
+        write_code(self.target_address.wrapping_add(self.patch_offset), &patch)?;
         self.active = true;
         Ok(())
     }
 
     /// Re-route the target to the trampoline so calls run the original code.
     ///
-    /// Performs a non-atomic ~14-byte write to the target prologue. See [`InlineHook`]'s
+    /// Performs a non-atomic multi-byte write to the target prologue. See [`InlineHook`]'s
     /// threading notes — this write races with any thread currently executing the target.
     pub fn disable(&mut self) -> Result<()> {
         if !self.installed {
@@ -414,8 +434,10 @@ impl InlineHook {
         if !self.active {
             return Err(HookError::InvalidState("hook is already disabled"));
         }
-        let patch = arch::generate_abs_jmp(self.trampoline_address);
-        write_code(self.target_address, &patch)?;
+        // The bytes before patch_offset already ran in place, so skip their copies at
+        // the start of the trampoline.
+        let patch = arch::generate_abs_jmp(self.trampoline_address.wrapping_add(self.patch_offset));
+        write_code(self.target_address.wrapping_add(self.patch_offset), &patch)?;
         self.active = false;
         Ok(())
     }
@@ -480,6 +502,7 @@ impl fmt::Debug for InlineHook {
             .field("target_address", &self.target_address)
             .field("detour_address", &self.detour_address)
             .field("trampoline_address", &self.trampoline_address)
+            .field("patch_offset", &self.patch_offset)
             .field("overwrite_size", &self.overwrite_size)
             .field("trampoline_size", &self.trampoline_size)
             .finish()
@@ -633,6 +656,7 @@ fn write_code(dest: *mut u8, src: &[u8]) -> Result<()> {
     let guard = unsafe { PermissionGuard::make_writable(dest, src.len()) }?;
     unsafe {
         copy_nonoverlapping(src.as_ptr(), dest, src.len());
+        arch::flush_icache(dest, src.len());
     }
     if let Err(e) = guard.restore() {
         log::error!("write_code: post-write permission restore failed at {dest:p}: {e:?}");
@@ -768,7 +792,7 @@ mod detour_macro_tests {
 /// static FOO_HOOK: OnceLock<TypedHook<FooFn>> = OnceLock::new();
 ///
 /// // A one-line body like `x * 2` optimizes down to a couple of bytes — too
-/// // short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+/// // short for the hook stub. Chaining a few ops keeps the compiled
 /// // prologue long enough to hook in a release build.
 /// #[inline(never)]
 /// extern "C" fn real_foo(x: i32) -> i32 {
@@ -873,7 +897,7 @@ impl<F: Copy> TypedHook<F> {
     ///
     /// # Safety
     /// Same as [`InlineHook::install_at`]: `target` must point to a valid function
-    /// entry point with at least ~14 bytes of non-terminating prologue, and the
+    /// entry point with a non-terminating prologue at least as long as the jump stub, and the
     /// detour's calling convention must match the target's. `F` must be a
     /// pointer-sized function pointer type — the const assert below enforces the
     /// size, but call-convention compatibility is the caller's responsibility.
@@ -1224,10 +1248,7 @@ mod drop_tests {
         (p as *mut u8, len)
     }
 
-    // Above the x86-64 canonical limit (0x0000_7FFF_FFFF_FFFF) — the OS can never map
-    // anything here, so mprotect on it fails deterministically no matter what else in
-    // the process is concurrently mapping/unmapping memory.
-    const UNMAPPABLE_TARGET: *mut u8 = 0x0000_8000_0000_0000 as *mut u8;
+    const UNMAPPABLE_TARGET: *mut u8 = os::NEVER_MAPPED as *mut u8;
 
     // If `uninstall()` fails to restore the original prologue during `Drop`, the target
     // still holds a JMP into the trampoline. `Drop` must leak the trampoline rather than
@@ -1246,6 +1267,7 @@ mod drop_tests {
                 installed: true,
                 active: false, // skip disable() so uninstall() goes straight to the restore
                 range_reserved: false, // this test never calls reserve_range
+                patch_offset: 0,
                 overwrite_size: 14,
                 target_address: UNMAPPABLE_TARGET,
                 detour_address: std::ptr::null(),
@@ -1550,6 +1572,7 @@ mod hook_registry_tests {
             installed: false,
             active: false,
             range_reserved: false,
+            patch_offset: 0,
             overwrite_size: 0x0E,
             target_address: address as *mut u8,
             detour_address: std::ptr::null(),

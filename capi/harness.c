@@ -25,7 +25,7 @@ extern int hookworm_uninstall(InlineHook *hook);
 extern void hookworm_free(InlineHook *hook);
 
 /*
- * Deterministic target with a prologue larger than the 14-byte JMP stub.
+ * Deterministic target with a prologue larger than the jump stub.
  * NOINLINE keeps the compiler from folding it into main(); building without
  * optimization (the default for the run scripts) guarantees a fat prologue.
  */

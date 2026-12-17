@@ -2,9 +2,9 @@
 //!
 //! [`HookError`] is a flat, matchable enum: consumers can distinguish a
 //! structurally un-hookable target ([`HookError::PrologueTooShort`],
-//! [`HookError::TargetTooShort`], [`HookError::NotRelocatable`]) from a
-//! transient OS failure
-//! ([`HookError::Os`]) or a lookup miss ([`HookError::SymbolNotFound`]) and
+//! [`HookError::TargetTooShort`], [`HookError::NotRelocatable`],
+//! [`HookError::ScratchRegisterInUse`], [`HookError::PointerAuthentication`])
+//! from a transient OS failure ([`HookError::Os`]) or a lookup miss ([`HookError::SymbolNotFound`]) and
 //! react accordingly. Addresses are carried as `usize` (not raw pointers) so the
 //! error stays `Send + Sync + 'static`, and no `zydis` types appear in any
 //! variant, keeping the decoder out of the public API.
@@ -45,7 +45,7 @@ pub enum HookError {
     #[error("name '{0}' contains an interior NUL byte")]
     InvalidName(String),
 
-    /// The target's prologue is too short to hold the 14-byte JMP stub: a
+    /// The target's prologue is too short to hold the jump stub: a
     /// control-flow terminator was reached before covering enough bytes. The
     /// function cannot be inline-hooked — use a different technique (GOT/IAT).
     #[error(
@@ -79,14 +79,32 @@ pub enum HookError {
         needed: usize,
     },
 
-    /// A displaced prologue instruction has a relative operand (a relative jump or
-    /// call, including conditional jumps, or a RIP-relative memory operand), and
-    /// such instructions aren't relocated into the trampoline.
+    /// A displaced prologue instruction has a PC-relative operand, and such
+    /// instructions aren't relocated into the trampoline: a relative jump or call
+    /// (including conditional jumps) or a RIP-relative memory operand on x86_64;
+    /// `adr`/`adrp`, a literal load, or a branch leaving the overwritten bytes on
+    /// AArch64.
     #[error(
-        "instruction '{0}' has a relative operand (jump, call, or RIP-relative address) \
-         and cannot be relocated"
+        "instruction '{0}' has a PC-relative operand (branch, literal load, or \
+         RIP/PC-relative address) and cannot be relocated"
     )]
     NotRelocatable(String),
+
+    /// A displaced prologue instruction writes the scratch register that the
+    /// trampoline's jump back to the target overwrites (X16 on AArch64), so the
+    /// value would be lost before the rest of the function reads it.
+    #[error("instruction '{0}' writes the scratch register the trampoline's jump back uses")]
+    ScratchRegisterInUse(String),
+
+    /// The target signs its return address with pointer authentication (AArch64
+    /// `paciasp`/`pacibsp` on a CPU that implements it). The detour would be
+    /// entered with the signed address and crash when it returns, so hooking such
+    /// targets isn't supported yet.
+    #[error("target at {address:#x} uses pointer authentication, which hooks don't support yet")]
+    PointerAuthentication {
+        /// The target function's entry point.
+        address: usize,
+    },
 
     /// An instruction could not be decoded while reading the target's prologue —
     /// the bytes at `address` are not valid x86-64, or the target isn't a real
@@ -197,6 +215,16 @@ pub enum CodeRangeError {
     /// forbids.
     #[error("code range length exceeds isize::MAX")]
     LengthExceedsIsizeMax,
+
+    /// A jump destination (detour or trampoline) is outside the range the
+    /// architecture's jump stub can encode: the low 48 bits on AArch64.
+    #[error("address is outside the range the jump stub can encode")]
+    BeyondJumpRange,
+
+    /// The target isn't aligned to the architecture's instruction size (4 bytes
+    /// on AArch64), so it can't be the start of an instruction.
+    #[error("code pointer is not aligned to an instruction boundary")]
+    Misaligned,
 }
 
 impl HookError {

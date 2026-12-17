@@ -28,7 +28,7 @@
 /// }
 ///
 /// // A one-line body like `x * 2` optimizes down to a couple of bytes — too
-/// // short for the 14-byte hook stub. Chaining a few ops keeps the compiled
+/// // short for the hook stub. Chaining a few ops keeps the compiled
 /// // prologue long enough to hook in a release build.
 /// #[inline(never)]
 /// extern "C" fn compute(x: i32) -> i32 {
