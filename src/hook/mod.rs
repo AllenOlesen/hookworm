@@ -343,10 +343,12 @@ impl InlineHook {
         }
         write_code(target.wrapping_add(prepared.patch_offset), &patch)?;
 
-        log::debug!("installed hook for '{name}' at {target:p} -> {detour:p}");
-
+        // Set before logging: if the logger panics, Drop must restore the target rather
+        // than free a trampoline it still jumps to.
         hook.installed = true;
         hook.active = active;
+
+        log::debug!("installed hook for '{name}' at {target:p} -> {detour:p}");
         Ok(hook)
     }
 

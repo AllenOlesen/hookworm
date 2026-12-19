@@ -28,6 +28,7 @@ macro_rules! target_fn {
 
 target_fn!(slot_target, 0x9E37_79B9_7F4A_7C15);
 target_fn!(static_detour_target, 0xD6E8_FEB8_6659_FD93);
+target_fn!(panicking_logger_target, 0xA076_1D64_78BD_642F);
 
 hookworm::static_detour! {
     static STATIC_HOOK: extern "C" fn(x: u64) -> u64;
@@ -43,7 +44,8 @@ extern "C" fn detour(x: u64) -> u64 {
     }
 }
 
-/// Calls whichever target is being installed, from inside hookworm's own logging.
+/// Calls whichever target is being installed, from inside hookworm's own logging, or
+/// panics there for `panicking_logger_target`.
 struct CallsTarget;
 
 impl log::Log for CallsTarget {
@@ -58,6 +60,8 @@ impl log::Log for CallsTarget {
         } else if message.starts_with("installed hook for 'STATIC_HOOK'") {
             CALLS_FROM_LOGGER.fetch_add(1, SeqCst);
             static_detour_target(std::hint::black_box(1));
+        } else if message.starts_with("installed hook for 'panicking_logger_target'") {
+            panic!("intentional logger panic");
         }
     }
     fn flush(&self) {}
@@ -118,6 +122,27 @@ fn static_detour_initialize_never_routes_to_an_empty_shim() {
     unsafe { STATIC_HOOK.enable() }.expect("enable");
     assert_eq!(static_detour_target(std::hint::black_box(7)), baseline + 1);
     unsafe { STATIC_HOOK.disable() }.expect("disable");
+}
+
+/// A failure here crashes the process: the target jumps into a freed trampoline.
+#[test]
+fn a_panicking_logger_leaves_the_target_restored() {
+    static HOOK: OnceLock<TypedHook<TargetFn>> = OnceLock::new();
+    call_targets_from_the_logger();
+    let baseline = panicking_logger_target(std::hint::black_box(7));
+
+    let install = std::panic::catch_unwind(|| unsafe {
+        TypedHook::install_into(
+            &HOOK,
+            "panicking_logger_target",
+            panicking_logger_target as TargetFn,
+            detour,
+        )
+        .map(|_| ())
+    });
+
+    assert!(install.is_err(), "logger never panicked");
+    assert_eq!(panicking_logger_target(std::hint::black_box(7)), baseline);
 }
 
 /// hookworm calls `VirtualProtect` to finish every patch, including the one that
