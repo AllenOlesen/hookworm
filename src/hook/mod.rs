@@ -1021,7 +1021,11 @@ impl<F: Copy> TypedHook<F> {
     /// `slot` is filled before the detour goes live, so the detour can always reach
     /// its hook through it. The two-line pattern leaves a gap that matters when
     /// hookworm itself calls the target while installing (`VirtualProtect`, or
-    /// anything the installed logger uses).
+    /// anything the installed logger uses). A detour reached that way is limited in
+    /// what it may call; see [`Self::enable`]'s Deadlocks section.
+    ///
+    /// A filled `slot` doesn't mean the install is finished. The target is patched
+    /// once more after that, so other threads must not call it until this returns.
     ///
     /// The returned `&'static Self` supports the full lifecycle: [`Self::enable`],
     /// [`Self::disable`], and [`Self::uninstall`] all take `&self`.
@@ -1143,6 +1147,15 @@ impl<F: Copy> TypedHook<F> {
     /// must still serialize hook operations and ensure no thread is currently
     /// executing inside the target function, exactly as required by
     /// [`InlineHook`]'s "Threading" docs.
+    ///
+    /// # Deadlocks
+    /// hookworm changes page permissions (`VirtualProtect`, `mprotect`) while holding
+    /// its internal locks, here and in [`Self::disable`], [`Self::uninstall`] and the
+    /// `install_into` functions. If the target is one of those functions or something
+    /// they call, the detour runs with the locks held. It may call [`Self::original`],
+    /// but it hangs if it calls [`Self::is_active`], [`Self::is_installed`] or
+    /// [`Self::as_inner`] on this hook, or installs, enables, disables or uninstalls
+    /// any hook.
     ///
     /// # Errors
     /// [`HookError::LockPoisoned`] if a prior panic left the internal lock
