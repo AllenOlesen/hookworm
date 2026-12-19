@@ -284,6 +284,18 @@ impl InlineHook {
         detour: *const u8,
         target_len: Option<usize>,
     ) -> Result<Self> {
+        unsafe { Self::install_with_state(name, target, detour, target_len, true) }
+    }
+
+    /// [`Self::install_at`], with a choice of starting state. Starting Inactive gives
+    /// the caller a chance to finish whatever the detour relies on before it can run.
+    unsafe fn install_with_state(
+        name: &str,
+        target: *mut u8,
+        detour: *const u8,
+        target_len: Option<usize>,
+        active: bool,
+    ) -> Result<Self> {
         // An already-hooked target starts with a JMP stub, which decodes as a
         // too-short prologue, so check the registry before decoding to report the
         // real problem. JMP_LEN is the minimum overwrite_size, so any overlap found
@@ -319,15 +331,24 @@ impl InlineHook {
         reserve_range(target as usize, prepared.overwrite_size)?;
         hook.range_reserved = true;
 
-        write_code(
-            target.wrapping_add(prepared.patch_offset),
-            &prepared.hook_bytes,
-        )?;
+        let mut patch = prepared.hook_bytes;
+        if !active {
+            // Swap only the jump, as disable() does: on aarch64 a `bti j` follows it.
+            let jmp = arch::generate_abs_jmp(
+                prepared
+                    .trampoline_address
+                    .wrapping_add(prepared.patch_offset),
+            );
+            patch[..jmp.len()].copy_from_slice(&jmp);
+        }
+        write_code(target.wrapping_add(prepared.patch_offset), &patch)?;
+
+        // Set before logging: if the logger panics, Drop must restore the target rather
+        // than free a trampoline it still jumps to.
+        hook.installed = true;
+        hook.active = active;
 
         log::debug!("installed hook for '{name}' at {target:p} -> {detour:p}");
-
-        hook.installed = true;
-        hook.active = true;
         Ok(hook)
     }
 
@@ -809,9 +830,8 @@ mod detour_macro_tests {
 /// }
 ///
 /// fn install() {
-///     let hook = unsafe { TypedHook::install("foo", real_foo as FooFn, my_detour as FooFn) }
+///     unsafe { TypedHook::install_into(&FOO_HOOK, "foo", real_foo as FooFn, my_detour as FooFn) }
 ///         .expect("hook install failed");
-///     FOO_HOOK.set(hook).ok();
 /// }
 ///
 /// // `black_box` on both sides of each call below is load-bearing, not
@@ -964,6 +984,23 @@ impl<F: Copy> TypedHook<F> {
         Ok(Self::from_inner(inner))
     }
 
+    /// Install a hook that leaves the target running its original code until
+    /// [`Self::enable`]. Public only so `static_detour!` can reach it; not a stable API.
+    ///
+    /// # Safety
+    /// Same as [`Self::install_at_raw`].
+    ///
+    /// # Errors
+    /// Same as [`InlineHook::install_at`].
+    #[doc(hidden)]
+    pub unsafe fn __install_inactive(name: &str, target: *mut u8, detour: F) -> Result<Self> {
+        Self::assert_f_is_pointer_sized();
+        let detour_ptr = unsafe { std::mem::transmute_copy::<F, *const u8>(&detour) };
+        let inner =
+            unsafe { InlineHook::install_with_state(name, target, detour_ptr, None, false) }?;
+        Ok(Self::from_inner(inner))
+    }
+
     fn from_inner(inner: InlineHook) -> Self {
         TypedHook {
             name: inner.function_name().to_string(),
@@ -981,6 +1018,15 @@ impl<F: Copy> TypedHook<F> {
     /// Treat a double-install as a programming error; the hook already inside
     /// `slot` is not disturbed.
     ///
+    /// `slot` is filled before the detour goes live, so the detour can always reach
+    /// its hook through it. The two-line pattern leaves a gap that matters when
+    /// hookworm itself calls the target while installing (`VirtualProtect`, or
+    /// anything the installed logger uses). A detour reached that way is limited in
+    /// what it may call; see [`Self::enable`]'s Deadlocks section.
+    ///
+    /// A filled `slot` doesn't mean the install is finished. The target is patched
+    /// once more after that, so other threads must not call it until this returns.
+    ///
     /// The returned `&'static Self` supports the full lifecycle: [`Self::enable`],
     /// [`Self::disable`], and [`Self::uninstall`] all take `&self`.
     ///
@@ -989,14 +1035,19 @@ impl<F: Copy> TypedHook<F> {
     ///
     /// # Errors
     /// Install errors from [`Self::install`], or `"hook slot already initialized"`
-    /// if `slot` was already set.
+    /// if `slot` was already set. If only the final switch to the detour fails, the
+    /// hook stays in `slot`, Inactive, and [`Self::enable`] can be retried on it.
     pub unsafe fn install_into(
         slot: &'static OnceLock<Self>,
         name: &str,
         target: F,
         detour: F,
     ) -> Result<&'static Self> {
-        Self::install_into_slot(slot, || unsafe { Self::install(name, target, detour) })
+        Self::assert_f_is_pointer_sized();
+        let target_ptr = unsafe { std::mem::transmute_copy::<F, *mut u8>(&target) };
+        Self::install_into_slot(slot, || unsafe {
+            Self::__install_inactive(name, target_ptr, detour)
+        })
     }
 
     /// Install a typed hook on a named export and place it into `slot` in a single
@@ -1008,31 +1059,35 @@ impl<F: Copy> TypedHook<F> {
     /// Same as [`Self::install_at_export`].
     ///
     /// # Errors
-    /// Resolve/install errors from [`Self::install_at_export`], or
-    /// `"hook slot already initialized"` if `slot` was already set.
+    /// Resolve/install errors from [`Self::install_at_export`], or any other error
+    /// [`Self::install_into`] returns.
     pub unsafe fn install_at_export_into(
         slot: &'static OnceLock<Self>,
         module: &str,
         export: &str,
         detour: F,
     ) -> Result<&'static Self> {
-        Self::install_into_slot(slot, || unsafe {
-            Self::install_at_export(module, export, detour)
+        Self::install_into_slot(slot, || {
+            let target = resolve_export_in(module, export)?;
+            unsafe { Self::__install_inactive(&format!("{module}!{export}"), target, detour) }
         })
     }
 
-    /// Run `install` only if `slot` is empty, so a full slot never has its
-    /// would-be target patched and then unpatched.
+    /// Run `install_inactive` only if `slot` is empty, so a full slot never has its
+    /// would-be target patched and then unpatched. The hook is enabled once it's in
+    /// `slot`, never before: the detour looks itself up there.
     fn install_into_slot(
         slot: &'static OnceLock<Self>,
-        install: impl FnOnce() -> Result<Self>,
+        install_inactive: impl FnOnce() -> Result<Self>,
     ) -> Result<&'static Self> {
         if slot.get().is_some() {
             return Err(HookError::SlotInitialized);
         }
-        let hook = install()?;
+        let hook = install_inactive()?;
         slot.set(hook).map_err(|_| HookError::SlotInitialized)?;
-        Ok(slot.get().expect("slot was just set"))
+        let hook = slot.get().expect("slot was just set");
+        unsafe { hook.enable() }?;
+        Ok(hook)
     }
 
     /// Compile-time check that `F` is pointer-sized. Fails the build with a clear
@@ -1092,6 +1147,15 @@ impl<F: Copy> TypedHook<F> {
     /// must still serialize hook operations and ensure no thread is currently
     /// executing inside the target function, exactly as required by
     /// [`InlineHook`]'s "Threading" docs.
+    ///
+    /// # Deadlocks
+    /// hookworm changes page permissions (`VirtualProtect`, `mprotect`) while holding
+    /// its internal locks, here and in [`Self::disable`], [`Self::uninstall`] and the
+    /// `install_into` functions. If the target is one of those functions or something
+    /// they call, the detour runs with the locks held. It may call [`Self::original`],
+    /// but it hangs if it calls [`Self::is_active`], [`Self::is_installed`] or
+    /// [`Self::as_inner`] on this hook, or installs, enables, disables or uninstalls
+    /// any hook.
     ///
     /// # Errors
     /// [`HookError::LockPoisoned`] if a prior panic left the internal lock

@@ -43,10 +43,14 @@
 //! // compiler treats repeated `compute(21)` call sites as redundant and
 //! // reuses the first result — silently hiding the hook taking effect.
 //! let baseline = black_box(compute(black_box(21)));
-//! let hook = unsafe {
-//!     TypedHook::install("compute", compute as ComputeFn, detour as ComputeFn)
+//! unsafe {
+//!     TypedHook::install_into(
+//!         &COMPUTE_HOOK,
+//!         "compute",
+//!         compute as ComputeFn,
+//!         detour as ComputeFn,
+//!     )
 //! }?;
-//! COMPUTE_HOOK.set(hook).ok();
 //! assert_eq!(black_box(compute(black_box(21))), baseline + 1);
 //!
 //! // `enable`/`disable`/`uninstall` take `&self`, so they're reachable
